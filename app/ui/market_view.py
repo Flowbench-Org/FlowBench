@@ -16,7 +16,8 @@ import threading
 import unicodedata
 
 import requests
-from PySide6.QtCore import (QEvent, QEasingCurve, QPoint, QPropertyAnimation,
+import shiboken6
+from PySide6.QtCore import (QEvent, QEasingCurve, QObject, QPoint, QPropertyAnimation,
                             QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QIcon, QKeySequence,
                            QPainter, QPainterPath, QPixmap, QShortcut)
@@ -296,18 +297,53 @@ def _download_icon_bytes(url: str):
         return bytes(data)
 
 
+class _IconDispatcher(QObject):
+    """GUI-thread bridge for async HTTP icon downloads (QTimer.singleShot in a
+    plain Python thread without a Qt event loop never fires)."""
+
+    ready = Signal(object, bytes)
+
+    def __init__(self):
+        super().__init__()
+        self.ready.connect(self._deliver)
+
+    def _deliver(self, callback, data):
+        try:
+            callback(data)
+        except RuntimeError:
+            pass
+
+
+_icon_dispatcher: _IconDispatcher | None = None
+
+
+def _get_icon_dispatcher():
+    global _icon_dispatcher
+    app = QApplication.instance()
+    if app is None:
+        return None
+    if _icon_dispatcher is None or not shiboken6.isValid(_icon_dispatcher):
+        _icon_dispatcher = _IconDispatcher()
+        _icon_dispatcher.moveToThread(app.thread())
+    return _icon_dispatcher
+
+
 def load_icon_async(icon_field, callback):
     data = decode_data_uri_icon(icon_field)
     if data is not None:
         callback(data)
         return
     if isinstance(icon_field, str) and icon_field.startswith(("http://", "https://")):
+        dispatcher = _get_icon_dispatcher()
+
         def _work():
             try:
                 data = _download_icon_bytes(icon_field)
-                QTimer.singleShot(0, lambda: callback(data))
+                if dispatcher is not None and shiboken6.isValid(dispatcher):
+                    dispatcher.ready.emit(callback, data)
             except Exception:
                 pass
+
         threading.Thread(target=_work, daemon=True).start()
 
 
@@ -324,6 +360,8 @@ class PluginIconLabel(QLabel):
         self._fallback_text(name, _fallback_color(entry))
 
         def _set(data):
+            if not shiboken6.isValid(self):
+                return
             pm = QPixmap()
             if pm.loadFromData(data):
                 self.setStyleSheet("")
@@ -334,9 +372,10 @@ class PluginIconLabel(QLabel):
 
     def _fallback_text(self, name: str, color: str):
         ch = (str(name)[:1] or "?").upper()
+        fg = _contrast_text_color(color)
         self.setText(ch)
         self.setStyleSheet(
-            f"color:#FFFFFF; font-size:18px; font-weight:600;"
+            f"color:{fg}; font-size:18px; font-weight:600;"
             f"background:{color}; border-radius:6px;")
 
 
@@ -427,8 +466,8 @@ class MarketCard(SimpleCardWidget):
         from qfluentwidgets import setCustomStyleSheet
         setCustomStyleSheet(
             self.unpubBtn,
-            "PushButton{color:#e81123;}",
-            "PushButton{color:#e81123;}")
+            "PushButton{color:#c42b1c;}",
+            "PushButton{color:#ff99a4;}")
 
     @staticmethod
     def _txt(v):
@@ -497,6 +536,8 @@ class MarketCard(SimpleCardWidget):
               f"This will create a Pull Request removing it from the marketplace index. "
               f"It will no longer be visible after the PR is merged. GitHub authorization required."),
             self.window())
+        box.yesButton.setText(L("确定", "OK"))
+        box.cancelButton.setText(L("取消", "Cancel"))
         if not box.exec():
             return
         self.view.unpublish_card(self)
@@ -555,6 +596,7 @@ class _StatePill(QWidget):
         painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
         painter.setPen(color)
         painter.drawText(self.rect(), Qt.AlignCenter, self._text)
+        painter.end()
 
 
 class LocalPluginCard(SimpleCardWidget):
@@ -634,6 +676,11 @@ class LocalPluginCard(SimpleCardWidget):
         lay.addWidget(self.actions, 0, Qt.AlignVCenter)
 
         self.update_from_record(rec)
+        qconfig.themeChanged.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self, *_):
+        if shiboken6.isValid(self) and getattr(self, "_rec", None) is not None:
+            self._refresh_icon(self._rec)
 
     # ---------- 增量更新 ----------
 
@@ -725,8 +772,9 @@ class LocalPluginCard(SimpleCardWidget):
         ch = (str(name)[:1] or "?").upper()
         label.setText(ch)
         bg = _fallback_color({"id": rec.pid})
+        fg = _contrast_text_color(bg)
         label.setStyleSheet(
-            f"color:#FFFFFF; font-size:18px; font-weight:600;"
+            f"color:{fg}; font-size:18px; font-weight:600;"
             f"background:{bg};"
             f" border-radius:6px;")
 
@@ -749,6 +797,8 @@ class LocalPluginCard(SimpleCardWidget):
                          L(f"确定删除插件\"{name}\"？插件文件将从磁盘移除。",
                            f"Remove plugin \"{name}\"? Its files will be deleted."),
                          self.window())
+        box.yesButton.setText(L("确定", "OK"))
+        box.cancelButton.setText(L("取消", "Cancel"))
         if not box.exec():
             return
         if plugin_manager.remove(pid):
@@ -802,11 +852,20 @@ class LocalPluginsPage(QWidget):
         brow.addStretch(1)
         root.addLayout(brow)
 
-        plugin_manager.changed.connect(lambda: QTimer.singleShot(0, self.refresh))
+        plugin_manager.changed.connect(self._schedule_refresh)
         self.refresh()
+
+    def _schedule_refresh(self):
+        QTimer.singleShot(0, self, self.refresh)
 
     def refresh(self):
         """增量刷新本地插件列表：保留已有行，只更新变化部分。"""
+        try:
+            import shiboken6
+            if not shiboken6.isValid(self) or not shiboken6.isValid(self.listLay):
+                return
+        except Exception:
+            pass
         records = plugin_manager.discover()
         # 收集现有行
         existing = {}
@@ -1177,13 +1236,16 @@ class PluginMarketPage(QWidget):
         self.client.download_ready.connect(self._on_downloaded)
         self.client.download_failed.connect(self._on_download_failed)
         self.client.install_counts_ready.connect(self._on_install_counts)
-        plugin_manager.changed.connect(lambda: QTimer.singleShot(0, self._refresh_buttons))
+        plugin_manager.changed.connect(self._schedule_refresh_buttons)
         self._load_github_identity()
         self._all_cards = []
         self._last_visible_count = 0
         self._market_source_suffix = ""
         self._incompatible_count = 0
         self._load()
+
+    def _schedule_refresh_buttons(self):
+        QTimer.singleShot(0, self, self._refresh_buttons)
 
     def _load_github_identity(self):
         """异步读取当前授权账号，用于只给插件作者显示下架操作。"""
@@ -1202,7 +1264,10 @@ class PluginMarketPage(QWidget):
                 login = cached_login
             else:
                 settings.set("github_login", login)
-            self.identityReady.emit(login)
+            try:
+                self.identityReady.emit(login)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -1958,22 +2023,31 @@ class PluginMarketPage(QWidget):
         def _work():
             try:
                 url, is_direct = self._github_unpublish(token, entry)
-                self.unpubOk.emit(url, is_direct, card)
+                try:
+                    self.unpubOk.emit(url, is_direct, card)
+                except RuntimeError:
+                    pass
             except Exception as e:
-                self.unpubErr.emit(str(e), card)
+                try:
+                    self.unpubErr.emit(str(e), card)
+                except RuntimeError:
+                    pass
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_unpub_ok(self, url, is_direct, card):
-        card.unpubBtn.setEnabled(True)
-        card.unpubBtn.setText(L("下架", "Unpublish"))
-        pid = card.entry.get("id", "?")
+        card_alive = shiboken6.isValid(card)
+        if card_alive:
+            card.unpubBtn.setEnabled(True)
+            card.unpubBtn.setText(L("下架", "Unpublish"))
+        pid = card.entry.get("id", "?") if card_alive else "?"
         if is_direct:
             InfoBar.success(L("下架成功", "Unpublished"),
                             L(f"插件 {pid} 已从市场下架，其他用户刷新后不再显示。",
                               f"Plugin {pid} removed from marketplace. It disappears for others after refresh."),
                             parent=self.window(), duration=6000)
             # 直接下架成功，从列表移除卡片
-            self._remove_card_from_list(card)
+            if card_alive:
+                self._remove_card_from_list(card)
         else:
             InfoBar.success(L("下架成功", "Unpublished"),
                             L(f"插件 {pid} 的下架请求已提交，将在几秒内自动生效。",
@@ -1982,17 +2056,20 @@ class PluginMarketPage(QWidget):
 
     def _remove_card_from_list(self, card):
         """从市场列表中移除一张卡片（下架成功后调用）。"""
-        card.setParent(None)
+        if shiboken6.isValid(card):
+            card.setParent(None)
+            card.deleteLater()
         if card in self._all_cards:
             self._all_cards.remove(card)
-        self._apply_filter()
+        self._apply_filter(self.searchEdit.text())
         count = len([c for c in self._all_cards if isinstance(c, MarketCard)])
         self.statusLabel.setText(
             L(f"共 {count} 个插件", f"{count} plugin(s) total"))
 
     def _on_unpub_err(self, msg, card):
-        card.unpubBtn.setEnabled(True)
-        card.unpubBtn.setText(L("下架", "Unpublish"))
+        if shiboken6.isValid(card):
+            card.unpubBtn.setEnabled(True)
+            card.unpubBtn.setText(L("下架", "Unpublish"))
         if "401" in msg or "Bad credentials" in msg:
             settings.set("github_token", "")
         InfoBar.error(L("下架失败", "Unpublish failed"), msg,
@@ -2012,7 +2089,8 @@ class PluginMarketPage(QWidget):
         username = gh_get_user(token)
         publisher = str(entry.get("publisher", "") or entry.get("author", ""))
         if publisher.strip() and publisher.strip().casefold() != username.strip().casefold():
-            raise PermissionError("GitHub account is not the plugin publisher")
+            raise PermissionError(L("当前 GitHub 账号不是该插件的发布者",
+                                    "GitHub account is not the plugin publisher"))
         can_push = gh_can_push(token)
         idx_path = f"{_MARKET_DIR}/plugins-index.json"
         plugin_path = f"{_MARKET_DIR}/{pid}.py"
@@ -2020,12 +2098,12 @@ class PluginMarketPage(QWidget):
         def _remove_from_index(repo_api, branch):
             idx_data, idx_sha = gh_get_json_file(repo_api, idx_path, branch, headers)
             if idx_data is None:
-                raise Exception("plugins-index.json not found")
+                raise Exception(L("未找到 plugins-index.json", "plugins-index.json not found"))
             before = len(idx_data.get("plugins", []))
             idx_data["plugins"] = [p for p in idx_data.get("plugins", [])
                                    if p.get("id") != pid]
             if before == len(idx_data["plugins"]):
-                raise Exception(f"Plugin {pid} not found in index")
+                raise Exception(L(f"在索引中未找到插件 {pid}", f"Plugin {pid} not found in index"))
             new_b64 = base64.b64encode(
                 json.dumps(idx_data, ensure_ascii=False, indent=2).encode()).decode()
             gh_put_file(repo_api, idx_path, new_b64,
@@ -2089,7 +2167,8 @@ class PluginMarketPage(QWidget):
                 f"Created automatically by FlowBench Marketplace."),
         }, timeout=15)
         if r.status_code not in (200, 201):
-            raise Exception(f"PR creation failed ({r.status_code}): {r.text}")
+            raise Exception(L(f"创建 PR 失败（{r.status_code}）：{r.text}",
+                              f"PR creation failed ({r.status_code}): {r.text}"))
         return r.json()["html_url"], False
 
     def _on_downloaded(self, entry, tmp_path):
@@ -2388,10 +2467,8 @@ class PublishDialog(MessageBoxBase):
         cbl.setSpacing(8)
         self.codeLabel = QLabel("------", self.codeClickBox)
         self.codeLabel.setAlignment(Qt.AlignCenter)
-        self.codeLabel.setStyleSheet(
-            "font-size:20px; font-weight:700; letter-spacing:2px;"
-            "font-family:'Consolas','Courier New',monospace; color:#0078D4;")
         # 授权码等宽、不可压缩，否则会被布局挤压导致截断
+        self._refresh_code_theme()
         self.codeLabel.setMinimumWidth(
             self.codeLabel.fontMetrics().horizontalAdvance("W" * 9) + 6)
         cbl.addWidget(self.codeLabel)
@@ -2401,12 +2478,8 @@ class PublishDialog(MessageBoxBase):
         # 预留足够宽度：label 最小宽 + 左右边距 + 间距 + 复制图标
         self.codeClickBox.setMinimumWidth(
             self.codeLabel.minimumWidth() + 28 + 8 + 16)
-        self.codeClickBox.setStyleSheet(
-            "#codeClickBox{background:rgba(0,120,212,0.10); border-radius:6px;"
-            " border:1px dashed rgba(0,120,212,0.35);}"
-            "#codeClickBox:hover{background:rgba(0,120,212,0.22);"
-            " border:1px solid #0078D4;}")
         self.codeClickBox.mousePressEvent = lambda _e: self._copy_device_code()
+        qconfig.themeChanged.connect(self._refresh_code_theme)
         codeRow.addWidget(self.codeClickBox)
         codeRow.addStretch(1)
         self.openBrowserBtn = PushButton(
@@ -2437,6 +2510,26 @@ class PublishDialog(MessageBoxBase):
         self.yesButton.setText(L("关闭", "Close"))
         self.cancelButton.hide()
         QTimer.singleShot(0, lambda: self._on_plugin_changed(self.combo.currentIndex()))
+
+    def _refresh_code_theme(self, *_):
+        if not shiboken6.isValid(self):
+            return
+        accent = "#8CCBFF" if isDarkTheme() else "#0067C0"
+        self.codeLabel.setStyleSheet(
+            f"font-size:20px; font-weight:700; letter-spacing:2px;"
+            f"font-family:'Consolas','Courier New',monospace; color:{accent};")
+        self.codeClickBox.setStyleSheet(
+            f"#codeClickBox{{background:rgba(0,120,212,0.10); border-radius:6px;"
+            f" border:1px dashed rgba(0,120,212,0.40);}}"
+            f"#codeClickBox:hover{{background:rgba(0,120,212,0.22);"
+            f" border:1px solid {accent};}}")
+
+    @staticmethod
+    def _safe_emit(sig, *args):
+        try:
+            sig.emit(*args)
+        except RuntimeError:
+            pass
 
     def _pick_icon(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -2572,9 +2665,9 @@ class PublishDialog(MessageBoxBase):
                     needs_reauth = False
                 if needs_reauth:
                     settings.set("github_token", "")
-                    self.reauthNeeded.emit(entry)
+                    self._safe_emit(self.reauthNeeded, entry)
                 else:
-                    self.proceedWithPublish.emit(entry, token)
+                    self._safe_emit(self.proceedWithPublish, entry, token)
             threading.Thread(target=_check, daemon=True).start()
             return
         if not token:
@@ -2605,14 +2698,14 @@ class PublishDialog(MessageBoxBase):
                 uri = str(d.get("verification_uri_complete")
                           or f"{d['verification_uri']}?user_code={code}")
                 # 切回主线程打开浏览器 + 更新 UI
-                self.deviceReady.emit(code, uri)
+                self._safe_emit(self.deviceReady, code, uri)
                 token = device_flow_poll(d["device_code"],
                                          d.get("interval", 5),
                                          d.get("expires_in", 900))
                 settings.set("github_token", token)
-                self.proceedWithPublish.emit(entry, token)
+                self._safe_emit(self.proceedWithPublish, entry, token)
             except Exception as e:
-                self.publishFailed.emit(str(e))
+                self._safe_emit(self.publishFailed, str(e))
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -2669,9 +2762,9 @@ class PublishDialog(MessageBoxBase):
         def _work():
             try:
                 result = self._github_publish(token, entry, plugin_bytes)
-                self.publishOk.emit(result)
+                self._safe_emit(self.publishOk, result)
             except Exception as e:
-                self.publishFailed.emit(str(e))
+                self._safe_emit(self.publishFailed, str(e))
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -2692,17 +2785,17 @@ class PublishDialog(MessageBoxBase):
 
         # ---------- 路径 A：所有者/协作者，直接提交到 master ----------
         if can_push:
-            self.statusUpdate.emit(L("检测到仓库写权限，直接上架…",
-                                     "Write access detected, publishing directly…"))
+            self._safe_emit(self.statusUpdate, L("检测到仓库写权限，直接上架…",
+                                                 "Write access detected, publishing directly…"))
             plugin_b64 = base64.b64encode(plugin_bytes).decode()
             plugin_path = f"{_MARKET_DIR}/{pid}.py"
 
             old_sha = gh_file_sha(upstream, plugin_path, _REPO_BRANCH, headers)
-            self.statusUpdate.emit(L("正在上传插件文件…", "Uploading plugin file…"))
+            self._safe_emit(self.statusUpdate, L("正在上传插件文件…", "Uploading plugin file…"))
             gh_put_file(upstream, plugin_path, plugin_b64,
                         f"Publish plugin: {pid}", _REPO_BRANCH, headers, old_sha)
 
-            self.statusUpdate.emit(L("正在更新插件索引…", "Updating plugin index…"))
+            self._safe_emit(self.statusUpdate, L("正在更新插件索引…", "Updating plugin index…"))
             idx_path = f"{_MARKET_DIR}/plugins-index.json"
             idx_data, idx_sha = gh_get_json_file(upstream, idx_path, _REPO_BRANCH, headers)
             if idx_data is None:
@@ -2717,8 +2810,8 @@ class PublishDialog(MessageBoxBase):
             return f"https://github.com/{_REPO_OWNER}/{_REPO_NAME}/commits/{_REPO_BRANCH}"
 
         # ---------- 路径 B：外部贡献者，Fork + PR ----------
-        self.statusUpdate.emit(
-            L(f"正在 Fork 仓库（{username}）…", f"Forking repository ({username})…"))
+        self._safe_emit(self.statusUpdate,
+                        L(f"正在 Fork 仓库（{username}）…", f"Forking repository ({username})…"))
 
         r = requests.post(f"{upstream}/forks", headers=headers, timeout=30)
         if r.status_code not in (200, 202):
@@ -2751,12 +2844,12 @@ class PublishDialog(MessageBoxBase):
         }, timeout=10)
         r.raise_for_status()
 
-        self.statusUpdate.emit(L("正在上传插件文件…", "Uploading plugin file…"))
+        self._safe_emit(self.statusUpdate, L("正在上传插件文件…", "Uploading plugin file…"))
         plugin_b64 = base64.b64encode(plugin_bytes).decode()
         gh_put_file(fork_api, f"{_MARKET_DIR}/{pid}.py", plugin_b64,
                     f"Publish plugin: {pid}", branch_name, headers)
 
-        self.statusUpdate.emit(L("正在更新插件索引…", "Updating plugin index…"))
+        self._safe_emit(self.statusUpdate, L("正在更新插件索引…", "Updating plugin index…"))
         idx_path = f"{_MARKET_DIR}/plugins-index.json"
         idx_data, idx_sha = gh_get_json_file(fork_api, idx_path, branch_name, headers)
         if idx_data is None:
@@ -2769,8 +2862,8 @@ class PublishDialog(MessageBoxBase):
         gh_put_file(fork_api, idx_path, new_b64,
                     f"Add plugin: {pid}", branch_name, headers, idx_sha)
 
-        self.statusUpdate.emit(L("正在提交，等待人工审核…",
-                                 "Submitting, awaiting manual review…"))
+        self._safe_emit(self.statusUpdate, L("正在提交，等待人工审核…",
+                                             "Submitting, awaiting manual review…"))
         pr_body = L(
             f"## 新插件提交\n\n"
             f"- **插件 ID**: {pid}\n"
@@ -2792,7 +2885,8 @@ class PublishDialog(MessageBoxBase):
             "maintainer_can_modify": True,
         }, timeout=15)
         if r.status_code not in (200, 201):
-            raise Exception(f"PR creation failed ({r.status_code}): {r.text}")
+            raise Exception(L(f"创建 PR 失败（{r.status_code}）：{r.text}",
+                              f"PR creation failed ({r.status_code}): {r.text}"))
         return r.json()["html_url"]
 
     def _on_publish_ok(self, url):

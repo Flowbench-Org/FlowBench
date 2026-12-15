@@ -25,6 +25,8 @@ for _cand in (_engine_name, os.path.join('engine', 'target', 'release', _engine_
         _desktop_engine = [(_cand, '.')]
         break
 
+_mcp_exe = [('dist/FlowBench-MCP.exe', '.')] if os.path.isfile('dist/FlowBench-MCP.exe') else []
+
 # 排除环境中无关的可编辑安装包（phantom_backend 等），
 # 避免把 torch/scipy 等巨型依赖拖进 exe。
 
@@ -48,8 +50,28 @@ a = Analysis(
         ('agent/sysmetrics.py', 'agent_template/linux/agent'),
         ('agent/__init__.py', 'agent_template/linux/agent'),
         *_engine_datas,
+        *_mcp_exe,
     ],
-    hiddenimports=['shiboken6.Shiboken', 'agent.engine_bridge', 'agent.worker'],
+    hiddenimports=[
+        'shiboken6.Shiboken',
+        'agent.engine_bridge',
+        'agent.worker',
+        'agent.hub',
+        'agent.sysmetrics',
+        'mcp_server',
+        'app.mcp',
+        'app.mcp.protocol',
+        'app.mcp.http_transport',
+        'app.mcp.stress_runner',
+        'app.mcp.collab_runtime',
+        'app.mcp.plugins_runtime',
+        'app.mcp.controller',
+        'app.mcp.tools',
+        'app.mcp.gui_bridge',
+        'app.services.qrcode_gen',
+        'app.services.mobile_companion',
+        'app.ui.mobile_view',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -111,8 +111,9 @@ def run_window(install_dir: Path, parent_pid: int = 0) -> int:
     app.setApplicationName("FlowBench Uninstall")
     setTheme({"dark": Theme.DARK, "light": Theme.LIGHT}.get(prefs["theme"], Theme.AUTO))
     setThemeColor(QColor(prefs["accent"] or DEFAULT_ACCENT))
+    use_zh = prefers_chinese(prefs)
     window = UninstallWindow(install_dir, parent_pid=parent_pid,
-                             chinese=prefers_chinese(prefs), resources=bundle_dir())
+                             chinese=use_zh, resources=bundle_dir())
     window.show()
     app.exec()
     return 0 if window.succeeded else 1

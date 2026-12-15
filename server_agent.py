@@ -217,7 +217,7 @@ def load_config(path: Path):
 def heartbeat_interval(config, event, metrics_on=False):
     """Seconds between heartbeats: faster during a job and while sending metrics."""
     interval = float(config.get("heartbeat_interval", 10))
-    if str((event or {}).get("state")) in {"starting", "running", "stopping"}:
+    if str((event or {}).get("state")) in {"starting", "running", "paused", "stopping"}:
         interval = float(config.get("job_heartbeat_interval", 2))
     if metrics_on:
         interval = min(interval, float(config.get("metrics_interval", 2)))
@@ -303,7 +303,8 @@ def validate_job(raw: dict, config: dict):
         if not url:
             scheme = "https" if proto == "HTTPS" else "http"
             default_port = 443 if proto == "HTTPS" else 80
-            url = f"{scheme}://{target}{'' if port == default_port else ':' + str(port)}"
+            host_part = f"[{target}]" if ":" in target and not target.startswith("[") else target
+            url = f"{scheme}://{host_part}{'' if port == default_port else ':' + str(port)}"
         parsed = urlsplit(url)
         try:
             explicit_port = parsed.port
@@ -338,14 +339,23 @@ class AgentRuntime:
             self.latest = dict(value)
 
     def _on_snapshot(self, data):
-        event = dict(data or {})
-        event.update({"state": "running", "job_id": self.job_id, "ts": time.time()})
-        self._set_event(event)
+        with self.lock:
+            if self.job is None or not self.job.running:
+                return
+            event = dict(data or {})
+            is_paused = bool(event.get("paused") or getattr(self.job, "paused", False))
+            event["paused"] = is_paused
+            if is_paused:
+                event["qps"] = 0.0
+                event["active"] = 0
+            state = "paused" if is_paused else "running"
+            event.update({"state": state, "job_id": self.job_id, "ts": time.time()})
+            self.latest = event
 
     def _on_report(self, data):
-        event = dict(data or {})
-        event.update({"state": "completed", "job_id": self.job_id, "ts": time.time()})
         with self.lock:
+            event = dict(data or {})
+            event.update({"state": "completed", "job_id": self.job_id, "ts": time.time()})
             self.latest = event
             self.job = None
             self.job_id = None
@@ -354,29 +364,59 @@ class AgentRuntime:
     def handle(self, command):
         ctype = command.get("type") if isinstance(command, dict) else None
         if ctype == "stop":
-            if self.job and self.job.running:
-                self.job.stop()
-                self._set_event({"state": "stopping", "job_id": self.job_id, "ts": time.time()})
+            with self.lock:
+                job = self.job
+                if job and job.running:
+                    job.stop()
+                    self.latest = {"state": "stopping", "job_id": self.job_id, "ts": time.time()}
+            return
+        if ctype == "pause":
+            with self.lock:
+                job = self.job
+                if job and job.running and hasattr(job, "pause"):
+                    if not job.pause():
+                        if not job.running:
+                            return
+                        raise ValueError("pause_not_supported")
+                    cur = dict(self.latest)
+                    cur.update({"state": "paused", "paused": True, "qps": 0.0, "active": 0, "job_id": self.job_id, "ts": time.time()})
+                    self.latest = cur
+            return
+        if ctype == "resume":
+            with self.lock:
+                job = self.job
+                if job and job.running and hasattr(job, "resume"):
+                    if not job.resume():
+                        if not job.running:
+                            return
+                        raise ValueError("pause_not_supported")
+                    cur = dict(self.latest)
+                    cur.update({"state": "running", "paused": False, "job_id": self.job_id, "ts": time.time()})
+                    self.latest = cur
             return
         if ctype == "sync_targets":
             targets = sorted({_host_from_target(x) for x in command.get("targets", []) if _host_from_target(x)})
             if not targets:
                 raise ValueError("target sync is empty; authorize a target in the desktop app first")
-            self.config["allowed_targets"] = targets
-            self._set_event({"state": "ready", "allowed_targets": targets, "ts": time.time()})
+            with self.lock:
+                self.config["allowed_targets"] = targets
+                self.latest = {"state": "ready", "allowed_targets": targets, "ts": time.time()}
             return
         if ctype != "start":
             raise ValueError("unsupported command")
-        if self.job and self.job.running:
-            raise ValueError("an authorized job is already running")
-        job = validate_job(command.get("config") or {}, self.config)
-        self.job_id = str(command.get("job_id") or uuid.uuid4().hex)
-        self._set_event({"state": "starting", "job_id": self.job_id, "target": job["target"], "protocol": job["protocol"], "ts": time.time()})
-        job_id = self.job_id
-        runner = self.job = make_stress_job(job, self._on_snapshot, self._on_report, self.config)
+        with self.lock:
+            if self.job and self.job.running:
+                raise ValueError("an authorized job is already running")
+            job = validate_job(command.get("config") or {}, self.config)
+            job_id = str(command.get("job_id") or uuid.uuid4().hex)
+            self.job_id = job_id
+            self.latest = {"state": "starting", "job_id": job_id, "target": job["target"], "protocol": job["protocol"], "ts": time.time()}
+            runner = self.job = make_stress_job(job, self._on_snapshot, self._on_report, self.config)
         if not runner.start():
-            self.job = None
-            self.job_id = None
+            with self.lock:
+                if self.job is runner:
+                    self.job = None
+                    self.job_id = None
             raise RuntimeError("job could not start")
         # Read from the local: a job that ends at once clears self.job.
         how = runner.describe() if hasattr(runner, "describe") else ""

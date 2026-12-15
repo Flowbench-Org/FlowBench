@@ -78,7 +78,9 @@ def find_engine_binary(config=None):
 
     dirs = []
     if getattr(sys, "frozen", False):
-        dirs.append(os.path.dirname(os.path.abspath(sys.executable)))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        dirs.append(exe_dir)
+        dirs.append(os.path.join(exe_dir, "_internal"))
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             dirs.append(meipass)
@@ -165,10 +167,15 @@ class RustStressJob:
         self.proc = None
         self.reader = None
         self.running = False
+        self._paused = False
+        self._pause_requested_at = 0.0
+        self._resume_requested_at = 0.0
+        self.supports_pause = False
         self.engine_version = None
         self._reported = False
         self._job_sent = False
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
         self._hello = threading.Event()
         self._hello_ok = False
         self._last_snapshot = None
@@ -216,9 +223,10 @@ class RustStressJob:
             self._job_sent = True
         self.running = True
         try:
-            self.proc.stdin.write(command + "\n")
-            self.proc.stdin.flush()
-        except (OSError, ValueError):
+            with self._stdin_lock:
+                self.proc.stdin.write(command + "\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, RuntimeError):
             with self._lock:
                 already_reported = self._reported
                 if not already_reported:
@@ -235,16 +243,62 @@ class RustStressJob:
             return False
         return True
 
+    @property
+    def paused(self):
+        return bool(self.running and self._paused)
+
+    def pause(self):
+        proc = self.proc
+        if not proc or not self.running:
+            return False
+        if not self.supports_pause:
+            return False
+        with self._stdin_lock:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    self._paused = True
+                    self._pause_requested_at = __import__("time").monotonic()
+                    self._resume_requested_at = 0.0
+                    proc.stdin.write('{"type":"pause"}\n')
+                    proc.stdin.flush()
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                self._paused = False
+        return False
+
+    def resume(self):
+        proc = self.proc
+        if not proc or not self.running:
+            return False
+        if not self.supports_pause:
+            return False
+        with self._stdin_lock:
+            prev_paused = self._paused
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    self._paused = False
+                    self._pause_requested_at = 0.0
+                    self._resume_requested_at = __import__("time").monotonic()
+                    proc.stdin.write('{"type":"resume"}\n')
+                    proc.stdin.flush()
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                self._paused = prev_paused
+                self._resume_requested_at = 0.0
+        return False
+
     def stop(self):
         proc = self.proc
+        self._paused = False
         if not proc:
             return
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.write('{"type":"stop"}\n')
-                proc.stdin.flush()
-        except (OSError, ValueError):
-            pass
+        with self._stdin_lock:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.write('{"type":"stop"}\n')
+                    proc.stdin.flush()
+            except (OSError, ValueError, RuntimeError):
+                pass
 
     # -- internals ---------------------------------------------------------
 
@@ -265,11 +319,22 @@ class RustStressJob:
                 if kind == "hello":
                     self._hello_ok = message.get("protocol") in KNOWN_PROTOCOLS
                     self.engine_version = message.get("version")
+                    caps = message.get("capabilities")
+                    self.supports_pause = isinstance(caps, list) and ("pause" in caps)
                     self._hello.set()
                 elif kind == "snapshot":
                     if self._reported:
                         continue  # ignore a snapshot that trails the report
                     message.pop("type", None)
+                    # Suppress stale transition snapshots already buffered in stdout pipe
+                    # right as pause() or resume() was sent.
+                    now_mono = __import__("time").monotonic()
+                    if self._paused and not message.get("paused"):
+                        if (now_mono - self._pause_requested_at) < 1.0:
+                            continue
+                    if not self._paused and message.get("paused"):
+                        if (now_mono - self._resume_requested_at) < 1.0:
+                            continue
                     self._last_snapshot = dict(message)
                     self.on_snapshot(message)
                 elif kind == "report":
@@ -292,11 +357,12 @@ class RustStressJob:
         if proc is not None:
             # Close stdin so an engine still waiting on it (EOF == stop)
             # exits, and so the pipe fd is not leaked.
-            try:
-                if proc.stdin and not proc.stdin.closed:
-                    proc.stdin.close()
-            except OSError:
-                pass
+            with self._stdin_lock:
+                try:
+                    if proc.stdin and not proc.stdin.closed:
+                        proc.stdin.close()
+                except (OSError, ValueError, RuntimeError):
+                    pass
             try:
                 proc.wait(timeout=EXIT_TIMEOUT)
             except Exception:
@@ -393,6 +459,20 @@ class _StressJob:
     @property
     def running(self):
         return bool(self._impl and getattr(self._impl, "running", False))
+
+    @property
+    def paused(self):
+        return bool(self._impl and getattr(self._impl, "paused", False))
+
+    def pause(self):
+        if self._impl and hasattr(self._impl, "pause"):
+            return bool(self._impl.pause())
+        return False
+
+    def resume(self):
+        if self._impl and hasattr(self._impl, "resume"):
+            return bool(self._impl.resume())
+        return False
 
     def start(self):
         if self._mode in ("auto", "rust"):

@@ -1,6 +1,7 @@
 """图表组件：基于 Qt 官方 QtCharts（QChartView）。
 
 交互（只缩放时间轴，纵轴自动适配可见的那一段数据）：
+- 悬停：在曲线对应采样点显示高亮点、纵向参考线以及随鼠标就近展示的数值浮窗
 - 滚轮：以鼠标所在时间点为中心平滑缩放一段（带缓动动画），缩到全貌时
   自动恢复实时跟随；已是全貌时继续向外滚动交给页面滚动
 - 左键拖动：放大后左右平移，可随时拖回原来的位置
@@ -9,9 +10,9 @@
 import math
 
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import (QEasingCurve, QMargins, QPointF, Qt,
+from PySide6.QtCore import (QEasingCurve, QMargins, QPointF, QRectF, Qt,
                             QVariantAnimation)
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy
 from qfluentwidgets import isDarkTheme
 from qfluentwidgets.common.config import qconfig
@@ -19,6 +20,37 @@ from qfluentwidgets.common.config import qconfig
 ACCENT = "#0078D4"
 PURPLE = "#8764B8"
 GREEN = "#107C10"
+
+_ADAPTIVE_PALETTE = {
+    "#0078D4": ("#0067C0", "#60CDFF"),
+    "#8764B8": ("#744DA9", "#C5A3FF"),
+    "#107C10": ("#0F7B0F", "#6CCB5F"),
+    "#D13438": ("#C42B1C", "#FF99A4"),
+    "#00B7C3": ("#007882", "#4DD0E1"),
+}
+
+
+def adaptive_color_hex(color: str | tuple[str, str], dark: bool | None = None) -> str:
+    """Resolve a theme-appropriate WCAG-AA color hex for light or dark mode."""
+    use_dark = isDarkTheme() if dark is None else bool(dark)
+    if isinstance(color, tuple) and len(color) == 2:
+        return str(color[1] if use_dark else color[0])
+    key = str(color or ACCENT).strip().upper()
+    pair = _ADAPTIVE_PALETTE.get(key)
+    if pair is not None:
+        return pair[1] if use_dark else pair[0]
+    qc = QColor(key)
+    if not qc.isValid():
+        return "#60CDFF" if use_dark else "#0067C0"
+    if use_dark and qc.lightness() < 150:
+        qc = qc.lighter(145)
+    elif not use_dark and qc.lightness() > 165:
+        qc = qc.darker(135)
+    return qc.name()
+
+
+def adaptive_chart_color(color: str | tuple[str, str], dark: bool | None = None) -> QColor:
+    return QColor(adaptive_color_hex(color, dark=dark))
 
 LINE_WIDTH = 3  # 曲线加粗
 
@@ -50,13 +82,18 @@ class HoverChart(QChartView):
         self._target = None        # 动画目标时间段
         self._follow_after = False  # 动画结束后是否恢复实时跟随
         self._pan = None           # 拖动平移：(起点像素 x, x0, x1)
+        self._hover_pos = None     # 最近一次视口内鼠标位置（QPointF）
+        self._hover = None         # 当前悬停点与数值浮窗状态
         self._series: dict[str, tuple[QLineSeries, str]] = {}
+        self._series_colors: dict[str, QColor] = {}
+        self._series_base_colors: dict[str, str | tuple[str, str]] = {}
 
         # 外观：透明背景融入卡片，图例置顶
         self.setRenderHint(QPainter.Antialiasing)
         # 不再使用框选放大：放大后无法拖回，体验差。
         self.setRubberBand(QChartView.RubberBand.NoRubberBand)
         self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
         self._chart.legend().setAlignment(Qt.AlignTop)
         self._chart.legend().setBackgroundVisible(False)
         self._chart.setBackgroundVisible(False)
@@ -95,10 +132,10 @@ class HoverChart(QChartView):
         qconfig.themeChanged.connect(self._apply_theme)
 
     def _apply_theme(self, *_):
-        """按当前深/浅色主题调整文字与网格颜色。"""
+        """按当前深/浅色主题调整文字、曲线与网格颜色。"""
         dark = isDarkTheme()
         label = QColor("#DDD") if dark else QColor("#222")     # 图例文字
-        axis = QColor("#999") if dark else QColor("#555")      # 坐标刻度
+        axis = QColor("#A8A8A8") if dark else QColor("#5E5E5E")  # 坐标刻度
         grid = QColor("#3A3A3A") if dark else QColor("#E2E2E2")  # 网格线
         line = QColor("#666") if dark else QColor("#BBB")      # 轴线
         self._chart.legend().setLabelColor(label)
@@ -108,13 +145,26 @@ class HoverChart(QChartView):
         self._ax.setGridLineColor(grid)
         self._ax.setLinePenColor(line)
         self._ay.setLinePenColor(line)
+        for name, (series, _unit) in self._series.items():
+            base = self._series_base_colors.get(name)
+            if base is None:
+                continue
+            qcolor = adaptive_chart_color(base, dark=dark)
+            pen = QPen(qcolor, LINE_WIDTH)
+            pen.setCosmetic(True)
+            series.setPen(pen)
+            self._series_colors[name] = qcolor
+        if self._hover is not None:
+            self._refresh_hover()
+            self.viewport().update()
 
     # ---- public ----
 
-    def add_series(self, name: str, color: str, unit: str = ""):
+    def add_series(self, name: str, color: str | tuple[str, str], unit: str = ""):
         s = QLineSeries(self)
         s.setName(name)
-        pen = QPen(QColor(color), LINE_WIDTH)  # 加粗曲线
+        qcolor = adaptive_chart_color(color)
+        pen = QPen(qcolor, LINE_WIDTH)  # 加粗曲线
         pen.setCosmetic(True)  # 缩放时保持视觉线宽
         s.setPen(pen)
         s.setPointsVisible(False)
@@ -122,6 +172,8 @@ class HoverChart(QChartView):
         s.attachAxis(self._ax)
         s.attachAxis(self._ay)
         self._series[name] = (s, unit)
+        self._series_colors[name] = qcolor
+        self._series_base_colors[name] = color
         return s
 
     def addLegend(self, offset=None):
@@ -134,6 +186,10 @@ class HoverChart(QChartView):
 
     def visible_range(self) -> tuple[float, float]:
         return self._ax.min(), self._ax.max()
+
+    def hover_state(self):
+        """返回当前悬停点及浮窗展示状态，未悬停时返回 None。"""
+        return self._hover
 
     def set_window_points(self, window_points: int):
         """安全调整实时窗口大小，并恢复自动跟随。"""
@@ -172,6 +228,8 @@ class HoverChart(QChartView):
             self._fit_axes_to_series()
         elif self._zoom_ani.state() != QVariantAnimation.State.Running:
             self._set_x_range(*self._clamp(*self.visible_range()))
+        if self._hover_pos is not None and self._pan is None:
+            self._refresh_hover()
 
     # ---- 坐标轴 ----
 
@@ -190,12 +248,14 @@ class HoverChart(QChartView):
         self._ax.setRange(x0, x1)
         self._ax.setTickInterval(_nice_step(x1 - x0))
         self._fit_y(x0, x1)
+        if self._hover_pos is not None and self._pan is None:
+            self._refresh_hover()
 
     def _fit_y(self, x0: float, x1: float):
         """纵轴按可见时间段内的数据自适应（含两侧相邻点，避免线段被截断）。"""
         y_max = self._y_min
         for series, _unit in self._series.values():
-            for point in series.pointsVector():
+            for point in series.points():
                 if x0 - 1 <= point.x() <= x1 + 1:
                     y_max = max(y_max, point.y())
         top = y_max if y_max > self._y_min else self._y_min + 1.0
@@ -289,6 +349,8 @@ class HoverChart(QChartView):
             self._target = None
             x0, x1 = self.visible_range()
             self._pan = (ev.position().x(), x0, x1)
+            self._hover = None
+            self.viewport().update()
             self._update_cursor()
             ev.accept()
             return
@@ -298,6 +360,8 @@ class HoverChart(QChartView):
         if self._pan is not None and ev.button() == Qt.MouseButton.LeftButton:
             self._view = self.visible_range()
             self._end_pan()
+            self._hover_pos = ev.position()
+            self._refresh_hover()
             ev.accept()
             return
         super().mouseReleaseEvent(ev)
@@ -307,7 +371,240 @@ class HoverChart(QChartView):
         self.reset_zoom()
         ev.accept()
 
-    # ---- 悬停数值 / 拖动 ----
+    # ---- 悬停高亮圆点与数值浮窗 ----
+
+    @staticmethod
+    def _format_hover_row(name: str, value: float, unit: str) -> tuple[str, str]:
+        unit_clean = unit.strip()
+        if unit_clean and name.endswith(unit_clean) and len(name) > len(unit_clean):
+            label = name[:-len(unit_clean)].rstrip()
+        else:
+            label = name
+        if unit_clean == "%":
+            val_text = f"{value:.1f}%"
+        elif unit_clean:
+            val_text = f"{value:.1f} {unit_clean}"
+        else:
+            val_text = f"{value:.1f}"
+        return label, val_text
+
+    def _view_to_chart(self, pos: QPointF) -> QPointF:
+        inv, ok = self.viewportTransform().inverted()
+        scene_pos = inv.map(pos) if ok else self.mapToScene(pos.toPoint())
+        return self._chart.mapFromScene(scene_pos)
+
+    def _chart_to_view(self, pos: QPointF) -> QPointF:
+        scene_pos = self._chart.mapToScene(pos)
+        return self.viewportTransform().map(scene_pos)
+
+    def _compute_hover(self, view_pos: QPointF):
+        plot_area = self._chart.plotArea()
+        if plot_area.width() <= 0 or plot_area.height() <= 0:
+            return None
+        chart_pos = self._view_to_chart(view_pos)
+        if not plot_area.contains(chart_pos):
+            return None
+
+        x0, x1 = self.visible_range()
+        span = max(x1 - x0, 1e-9)
+        frac = (chart_pos.x() - plot_area.left()) / plot_area.width()
+        data_x = x0 + frac * span
+        max_dx = max(0.6, span * 14.0 / max(plot_area.width(), 1.0))
+
+        items = []
+        for name, (series, unit) in self._series.items():
+            count = series.count()
+            if count == 0:
+                continue
+            idx = max(0, min(count - 1, int(round(data_x))))
+            pt = series.at(idx)
+            if pt.x() < x0 - 1e-6 or pt.x() > x1 + 1e-6 or abs(data_x - pt.x()) > max_dx:
+                continue
+            pt_chart = self._chart.mapToPosition(pt, series)
+            pt_view = self._chart_to_view(pt_chart)
+            label, val_text = self._format_hover_row(name, pt.y(), unit)
+            color = self._series_colors.get(name) or series.pen().color()
+            items.append({
+                "name": name,
+                "label": label,
+                "value": pt.y(),
+                "value_text": val_text,
+                "index": idx,
+                "x": pt.x(),
+                "color": color,
+                "point": pt_view,
+            })
+
+        if not items:
+            return None
+
+        top_left = self._chart_to_view(plot_area.topLeft())
+        bottom_right = self._chart_to_view(plot_area.bottomRight())
+        plot_view = QRectF(top_left, bottom_right).normalized()
+        snap_x = items[0]["point"].x()
+        nearest = min(items, key=lambda item: abs(item["point"].y() - view_pos.y()))
+        return {
+            "items": items,
+            "snap_x": snap_x,
+            "anchor_y": nearest["point"].y(),
+            "plot_view": plot_view,
+            "cursor": view_pos,
+        }
+
+    def _refresh_hover(self):
+        new_hover = (
+            self._compute_hover(self._hover_pos)
+            if (self._hover_pos is not None and self._pan is None)
+            else None
+        )
+        if new_hover is not None or self._hover is not None:
+            self._hover = new_hover
+            self.viewport().update()
+
+    def _clear_hover(self):
+        self._hover_pos = None
+        if self._hover is not None:
+            self._hover = None
+            self.viewport().update()
+
+    def _paint_hover_overlay(self, painter: QPainter):
+        state = self._hover
+        if not state:
+            return
+        plot_view: QRectF = state["plot_view"]
+        snap_x: float = state["snap_x"]
+        items: list[dict] = state["items"]
+        dark = isDarkTheme()
+
+        # 1. 纵向虚线参考线（与采样点对齐）
+        painter.save()
+        painter.setClipRect(plot_view)
+        guide_color = QColor(255, 255, 255, 68) if dark else QColor(0, 0, 0, 52)
+        guide_pen = QPen(guide_color, 1.0, Qt.PenStyle.DashLine)
+        painter.setPen(guide_pen)
+        painter.drawLine(QPointF(snap_x, plot_view.top()), QPointF(snap_x, plot_view.bottom()))
+        painter.restore()
+
+        # 2. 曲线上的悬停高亮圆点（留出外扩裁剪区，避免 0% / 100% 边界处圆点被截半）
+        painter.save()
+        painter.setClipRect(plot_view.adjusted(-9.0, -9.0, 9.0, 9.0))
+        ring_color = QColor("#252525") if dark else QColor("#FFFFFF")
+        for item in items:
+            pt = item["point"]
+            color = QColor(item["color"])
+            halo = QColor(color)
+            halo.setAlpha(72)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(halo)
+            painter.drawEllipse(pt, 7.5, 7.5)
+
+            painter.setPen(QPen(ring_color, 1.8))
+            painter.setBrush(color)
+            painter.drawEllipse(pt, 4.5, 4.5)
+        painter.restore()
+
+        # 3. 点旁边的数值浮窗卡片
+        label_font = QFont(self.font())
+        label_font.setPointSizeF(9.0)
+        label_font.setBold(False)
+        val_font = QFont(self.font())
+        val_font.setPointSizeF(9.0)
+        val_font.setBold(True)
+        fm_label = QFontMetricsF(label_font)
+        fm_val = QFontMetricsF(val_font)
+
+        pad_x = 10.0
+        pad_y = 7.0
+        row_gap = 5.0
+        dot_r = 3.2
+        dot_gap = 7.0
+        col_gap = 12.0
+        row_h = max(fm_label.height(), fm_val.height(), 16.0)
+        max_label_w = max(fm_label.horizontalAdvance(item["label"]) for item in items)
+        max_val_w = max(fm_val.horizontalAdvance(item["value_text"]) for item in items)
+        box_w = pad_x * 2 + dot_r * 2 + dot_gap + max_label_w + col_gap + max_val_w
+        box_h = pad_y * 2 + len(items) * row_h + max(0, len(items) - 1) * row_gap
+
+        vw = float(self.viewport().width())
+        vh = float(self.viewport().height())
+        offset_x = 14.0
+        box_x = snap_x + offset_x
+        if box_x + box_w > plot_view.right() - 4.0:
+            box_x = snap_x - offset_x - box_w
+        box_x = max(4.0, min(box_x, max(4.0, vw - box_w - 4.0)))
+
+        min_y = max(4.0, plot_view.top() + 2.0)
+        max_y = min(vh - box_h - 4.0, plot_view.bottom() - box_h - 2.0)
+        if max_y < min_y:
+            box_y = max(4.0, min(state["anchor_y"] - box_h / 2.0, max(4.0, vh - box_h - 4.0)))
+        else:
+            box_y = max(min_y, min(state["anchor_y"] - box_h / 2.0, max_y))
+
+        card_rect = QRectF(box_x, box_y, box_w, box_h)
+
+        # 轻阴影 + 圆角半透明背景
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 48 if dark else 22))
+        painter.drawRoundedRect(card_rect.translated(0.0, 2.0), 7.0, 7.0)
+
+        bg = QColor(34, 34, 34, 240) if dark else QColor(255, 255, 255, 248)
+        border = QColor(255, 255, 255, 38) if dark else QColor(0, 0, 0, 30)
+        painter.setBrush(bg)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawRoundedRect(card_rect, 7.0, 7.0)
+
+        label_color = QColor("#C6C6C6") if dark else QColor("#555555")
+        val_color = QColor("#F5F5F5") if dark else QColor("#1A1A1A")
+        label_x = box_x + pad_x + dot_r * 2 + dot_gap
+        val_right = box_x + box_w - pad_x
+
+        for i, item in enumerate(items):
+            row_top = box_y + pad_y + i * (row_h + row_gap)
+            row_cy = row_top + row_h / 2.0
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(item["color"]))
+            painter.drawEllipse(QPointF(box_x + pad_x + dot_r, row_cy), dot_r, dot_r)
+
+            painter.setFont(label_font)
+            painter.setPen(label_color)
+            painter.drawText(
+                QRectF(label_x, row_top, max_label_w + 2.0, row_h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                item["label"],
+            )
+
+            painter.setFont(val_font)
+            painter.setPen(val_color)
+            painter.drawText(
+                QRectF(val_right - max_val_w - 2.0, row_top, max_val_w + 2.0, row_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                item["value_text"],
+            )
+        painter.restore()
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        if self._hover is not None:
+            painter = QPainter(self.viewport())
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.TextAntialiasing, True)
+            self._paint_hover_overlay(painter)
+            painter.end()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self._hover_pos is not None and self._pan is None:
+            self._refresh_hover()
+
+    def leaveEvent(self, ev):
+        self._clear_hover()
+        super().leaveEvent(ev)
+
+    def hideEvent(self, ev):
+        self._clear_hover()
+        super().hideEvent(ev)
 
     def mouseMoveEvent(self, ev):
         pos = ev.position()
@@ -319,13 +616,6 @@ class HoverChart(QChartView):
                 self._set_x_range(*self._clamp(x0 + shift, x1 + shift))
             ev.accept()
             return
-        lines = []
-        for name, (s, unit) in self._series.items():
-            if s.count() == 0:
-                continue
-            v = self.chart().mapToValue(pos, s)
-            idx = max(0, min(s.count() - 1, int(round(v.x()))))
-            ys = s.at(idx).y()
-            lines.append(f"{name}: {ys:.1f}{unit}")
-        self.setToolTip("\n".join(lines) if lines else "")
+        self._hover_pos = pos
+        self._refresh_hover()
         super().mouseMoveEvent(ev)

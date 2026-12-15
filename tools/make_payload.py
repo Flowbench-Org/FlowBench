@@ -23,11 +23,15 @@ from flowbench_installer import core  # noqa: E402
 
 
 def app_version() -> str:
-    text = (ROOT / "app" / "services" / "updater.py").read_text(encoding="utf-8")
-    match = re.search(r'^APP_VERSION = "([^"]+)"', text, re.M)
-    if not match:
-        raise SystemExit("APP_VERSION not found in app/services/updater.py")
-    return match.group(1)
+    for filename in ("version.py", "updater.py"):
+        path = ROOT / "app" / "services" / filename
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        match = re.search(r'^APP_VERSION = "([^"]+)"', text, re.M)
+        if match:
+            return match.group(1)
+    raise SystemExit("APP_VERSION not found in app/services/version.py")
 
 
 def collect(app_dir: Path, uninstaller: Path):

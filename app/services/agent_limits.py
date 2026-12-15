@@ -95,6 +95,7 @@ _REFUSALS = (
     (r"^protocol is not allowed: (?P<asked>\S+)", "protocol"),
     (r"^target is not in the agent allow-list: (?P<asked>\S+)", "target"),
     (r"^an authorized job is already running", "busy"),
+    (r"^pause_not_supported$", "pause_unsupported"),
 )
 
 

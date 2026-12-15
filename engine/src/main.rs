@@ -46,6 +46,8 @@ enum Command {
         job_id: String,
         config: JobConfig,
     },
+    Pause,
+    Resume,
     Stop,
 }
 
@@ -78,9 +80,13 @@ enum Event {
         engine: &'static str,
         version: &'static str,
         protocol: u32,
+        capabilities: Vec<&'static str>,
     },
     Snapshot {
         running: bool,
+        paused: bool,
+        elapsed: f64,
+        duration: f64,
         total: u64,
         success: u64,
         fail: u64,
@@ -220,6 +226,56 @@ struct RateLimiter {
     state: Mutex<(f64, Instant)>,
 }
 
+struct PauseClock {
+    t0: Instant,
+    duration: Duration,
+    paused_total: Duration,
+    paused_at: Option<Instant>,
+}
+
+impl PauseClock {
+    fn new(t0: Instant, duration: Duration) -> Self {
+        PauseClock {
+            t0,
+            duration,
+            paused_total: Duration::ZERO,
+            paused_at: None,
+        }
+    }
+
+    fn pause(&mut self, now: Instant) {
+        if self.paused_at.is_none() {
+            self.paused_at = Some(now);
+        }
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused_total += now.saturating_duration_since(at);
+        }
+    }
+
+    fn active_elapsed(&self, now: Instant) -> Duration {
+        let extra = self
+            .paused_at
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or(Duration::ZERO);
+        now.saturating_duration_since(self.t0)
+            .saturating_sub(self.paused_total + extra)
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        if self.paused_at.is_some() {
+            return false;
+        }
+        self.active_elapsed(now) >= self.duration
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        self.duration.saturating_sub(self.active_elapsed(now))
+    }
+}
+
 impl RateLimiter {
     fn new(rate: f64) -> Self {
         let rate = rate.max(0.1);
@@ -234,11 +290,38 @@ impl RateLimiter {
         }
     }
 
+    /// Reset token refill timestamp while paused so resuming never causes a 2x burst.
+    async fn reset_after_pause(&self) {
+        let mut guard = self.state.lock().await;
+        guard.1 = Instant::now();
+        guard.0 = guard.0.min(1.0);
+    }
+
     /// Returns true when a token was taken, false if stop/deadline came first.
-    async fn acquire(&self, stop: &AtomicBool, deadline: Instant) -> bool {
+    async fn acquire(
+        &self,
+        stop: &AtomicBool,
+        paused: &AtomicBool,
+        clock: &Arc<Mutex<PauseClock>>,
+    ) -> bool {
         loop {
-            if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if stop.load(Ordering::Relaxed) {
                 return false;
+            }
+            if paused.load(Ordering::Relaxed) {
+                {
+                    let mut guard = self.state.lock().await;
+                    guard.1 = Instant::now();
+                    guard.0 = guard.0.min(1.0);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            {
+                let c = clock.lock().await;
+                if c.is_expired(Instant::now()) {
+                    return false;
+                }
             }
             let wait = {
                 let mut guard = self.state.lock().await;
@@ -378,7 +461,24 @@ fn http_request_bytes(cfg: &JobConfig) -> u64 {
     }
     // reqwest turns URL credentials into a Basic authorization header.
     if !url.username().is_empty() || url.password().is_some() {
-        let decoded = |s: &str| s.len() - 2 * s.matches('%').count();
+        let decoded = |s: &str| {
+            let bytes = s.as_bytes();
+            let mut len = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit()
+                {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                len += 1;
+            }
+            len
+        };
         let n = decoded(url.username()) + 1 + url.password().map_or(0, decoded);
         total += line("authorization", "Basic ".len() + n.div_ceil(3) * 4);
     }
@@ -494,11 +594,15 @@ async fn build_snapshot(
     stats: &Stats,
     sem: &Semaphore,
     threads: u32,
-    t0: Instant,
+    clock: &Arc<Mutex<PauseClock>>,
+    paused: &AtomicBool,
     duration: f64,
 ) -> Event {
     let now = Instant::now();
-    let qps = {
+    let is_paused = paused.load(Ordering::Relaxed);
+    let qps = if is_paused {
+        0.0
+    } else {
         let mut buckets = stats.buckets.lock().await;
         while let Some(front) = buckets.front() {
             if now.duration_since(front.0) > Duration::from_secs(1) {
@@ -518,10 +622,18 @@ async fn build_snapshot(
         }
     };
     let available = sem.available_permits() as u64;
-    let active = (threads as u64).saturating_sub(available);
-    let progress = (now.duration_since(t0).as_secs_f64() / duration.max(0.1)).min(1.0);
+    let active = if is_paused {
+        0
+    } else {
+        (threads as u64).saturating_sub(available)
+    };
+    let elapsed = clock.lock().await.active_elapsed(now).as_secs_f64();
+    let progress = (elapsed / duration.max(0.1)).min(1.0);
     Event::Snapshot {
         running: true,
+        paused: is_paused,
+        elapsed: elapsed.min(duration),
+        duration,
         total: stats.total.load(Ordering::Relaxed),
         success: stats.success.load(Ordering::Relaxed),
         fail: stats.fail.load(Ordering::Relaxed),
@@ -534,7 +646,13 @@ async fn build_snapshot(
     }
 }
 
-async fn run_job(cfg: JobConfig, stop: Arc<AtomicBool>, out: Out) {
+async fn run_job(
+    cfg: JobConfig,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    clock: Arc<Mutex<PauseClock>>,
+    out: Out,
+) {
     // Defense in depth: the Python side already validated this job, but the
     // engine still refuses to run without a concrete target.
     if cfg.target.trim().is_empty() {
@@ -546,7 +664,11 @@ async fn run_job(cfg: JobConfig, stop: Arc<AtomicBool>, out: Out) {
         return;
     }
     let threads = cfg.threads.max(1);
-    let duration = cfg.duration.max(0.0);
+    let duration = if cfg.duration.is_finite() && cfg.duration > 0.0 {
+        cfg.duration.min(365.0 * 86400.0 * 10.0)
+    } else {
+        0.0
+    };
 
     let timeout = Duration::from_millis(cfg.timeout.max(1));
     let client = match reqwest::Client::builder()
@@ -575,25 +697,59 @@ async fn run_job(cfg: JobConfig, stop: Arc<AtomicBool>, out: Out) {
     let stats = Arc::new(Stats::new());
     let sem = Arc::new(Semaphore::new(threads as usize));
     let limiter = RateLimiter::new(cfg.rate);
-    let t0 = Instant::now();
-    let deadline = t0 + Duration::from_secs_f64(duration);
+    {
+        let mut c = clock.lock().await;
+        c.t0 = Instant::now();
+        c.duration = Duration::from_secs_f64(duration);
+        c.paused_total = Duration::ZERO;
+        c.paused_at = if paused.load(Ordering::Acquire) {
+            Some(c.t0)
+        } else {
+            None
+        };
+    }
 
-    // Snapshot ticker.
+    // Snapshot ticker (also wakes immediately on pause/resume state change).
+    let (state_tx, mut state_rx) = tokio::sync::watch::channel(paused.load(Ordering::Relaxed));
     let snap = {
         let stats = stats.clone();
         let sem = sem.clone();
         let out = out.clone();
         let stop = stop.clone();
+        let paused = paused.clone();
+        let clock = clock.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
             ticker.tick().await; // consume the immediate first tick
             loop {
-                ticker.tick().await;
-                if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    changed = state_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if stop.load(Ordering::Relaxed) || clock.lock().await.is_expired(Instant::now()) {
                     break;
                 }
-                let event = build_snapshot(&stats, &sem, threads, t0, duration).await;
+                let event = build_snapshot(&stats, &sem, threads, &clock, &paused, duration).await;
                 emit(&out, &event).await;
+            }
+        })
+    };
+    let state_notifier = {
+        let paused = paused.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut last = paused.load(Ordering::Relaxed);
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let cur = paused.load(Ordering::Relaxed);
+                if cur != last {
+                    last = cur;
+                    let _ = state_tx.send(cur);
+                }
             }
         })
     };
@@ -603,24 +759,44 @@ async fn run_job(cfg: JobConfig, stop: Arc<AtomicBool>, out: Out) {
     let cfg = Arc::new(cfg);
     // Flipped once the drain grace is over; cancels requests still in flight.
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-        if !limiter.acquire(&stop, deadline).await {
+    while !stop.load(Ordering::Relaxed) {
+        if clock.lock().await.is_expired(Instant::now()) {
             break;
         }
-        // Wait for a free slot, re-checking stop: when every slot is busy on a
+        if !limiter.acquire(&stop, &paused, &clock).await {
+            break;
+        }
+        // Wait for a free slot, re-checking stop/pause: when every slot is busy on a
         // slow target, a stop must not wait for an in-flight request to end.
         let permit = loop {
-            let wake = (Instant::now() + Duration::from_millis(100)).min(deadline);
+            if stop.load(Ordering::Relaxed) {
+                break None;
+            }
+            if paused.load(Ordering::Acquire) {
+                limiter.reset_after_pause().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let rem = clock.lock().await.remaining(Instant::now());
+            if rem.is_zero() {
+                break None;
+            }
+            let wake = Instant::now() + rem.min(Duration::from_millis(100));
             match tokio::time::timeout_at(wake, sem.clone().acquire_owned()).await {
                 Ok(Ok(permit)) => break Some(permit),
                 Ok(Err(_)) => break None, // semaphore closed
-                Err(_) if stop.load(Ordering::Relaxed) || Instant::now() >= deadline => break None,
+                Err(_) if stop.load(Ordering::Relaxed) => break None,
                 Err(_) => {}
             }
         };
         let Some(permit) = permit else { break };
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if paused.load(Ordering::Acquire) {
+            drop(permit);
+            limiter.reset_after_pause().await;
+            continue;
         }
         let stats = stats.clone();
         let cfg = cfg.clone();
@@ -644,9 +820,15 @@ async fn run_job(cfg: JobConfig, stop: Arc<AtomicBool>, out: Out) {
 
     // The test window ends here (a stop is seen within ~100 ms); time spent
     // draining in-flight requests is not test time (matches the Python engines).
-    let ended = Instant::now().min(deadline);
+    let elapsed = clock
+        .lock()
+        .await
+        .active_elapsed(Instant::now())
+        .as_secs_f64()
+        .min(duration);
     stop.store(true, Ordering::Relaxed);
     snap.abort();
+    state_notifier.abort();
 
     // In-flight requests get a short grace to finish (and count), then the
     // rest are cancelled. Waiting for every permit afterwards means no task is
@@ -659,7 +841,6 @@ async fn run_job(cfg: JobConfig, stop: Arc<AtomicBool>, out: Out) {
     drop(cancel_rx);
 
     // Final report.
-    let elapsed = ended.duration_since(t0).as_secs_f64();
     let mut lats = stats.latencies.lock().await.clone();
     lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let avg = if lats.is_empty() {
@@ -700,11 +881,13 @@ async fn main() {
             engine: "flowbench-engine",
             version: env!("CARGO_PKG_VERSION"),
             protocol: PROTOCOL,
+            capabilities: vec!["pause"],
         },
     )
     .await;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let mut reader = BufReader::new(tokio::io::stdin()).lines();
 
     // Read commands until the first `start` (or an early stop / EOF).
@@ -717,6 +900,7 @@ async fn main() {
                 }
                 match serde_json::from_str::<Command>(trimmed) {
                     Ok(Command::Start { config, .. }) => break config,
+                    Ok(Command::Pause | Command::Resume) => {}
                     Ok(Command::Stop) => std::process::exit(0),
                     Err(e) => {
                         emit(&out, &Event::Error { message: format!("bad command: {e}") }).await;
@@ -728,17 +912,42 @@ async fn main() {
         }
     };
 
+    let safe_dur = if cfg.duration.is_finite() && cfg.duration > 0.0 {
+        cfg.duration.min(365.0 * 86400.0 * 10.0)
+    } else {
+        0.0
+    };
+    let clock = Arc::new(Mutex::new(PauseClock::new(
+        Instant::now(),
+        Duration::from_secs_f64(safe_dur),
+    )));
+
     // Keep reading stdin during the job: a stop command or EOF (parent gone)
-    // both stop the run.
+    // both stop the run; pause and resume freeze/unfreeze the job clock.
     let watcher = {
         let stop = stop.clone();
+        let paused = paused.clone();
+        let clock = clock.clone();
         tokio::spawn(async move {
             loop {
                 match reader.next_line().await {
                     Ok(Some(line)) => {
-                        if let Ok(Command::Stop) = serde_json::from_str::<Command>(line.trim()) {
-                            stop.store(true, Ordering::Relaxed);
-                            break;
+                        match serde_json::from_str::<Command>(line.trim()) {
+                            Ok(Command::Stop) => {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            Ok(Command::Pause) => {
+                                let mut c = clock.lock().await;
+                                c.pause(Instant::now());
+                                paused.store(true, Ordering::Release);
+                            }
+                            Ok(Command::Resume) => {
+                                let mut c = clock.lock().await;
+                                c.resume(Instant::now());
+                                paused.store(false, Ordering::Release);
+                            }
+                            _ => {}
                         }
                     }
                     _ => {
@@ -750,7 +959,7 @@ async fn main() {
         })
     };
 
-    run_job(cfg, stop.clone(), out.clone()).await;
+    run_job(cfg, stop.clone(), paused.clone(), clock.clone(), out.clone()).await;
     watcher.abort();
     // tokio's blocking stdin read cannot be cancelled, so a normal return
     // would hang on runtime shutdown. Exit explicitly now that the report

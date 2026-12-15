@@ -206,7 +206,7 @@ class UninstallWindow(InstallerWindow):
         if pct < 94:
             return self.t("正在删除快捷方式和卸载信息…", "Removing shortcuts and the Apps entry…"), ""
         if pct < 100:
-            return self.t("正在删除设置和日志…", "Deleting settings and logs…"), ""
+            return self.t("正在删除设置、插件和日志…", "Deleting settings, plugins and logs…"), ""
         return "", ""
 
     def _progress_text(self) -> str:
@@ -274,6 +274,8 @@ class UninstallWindow(InstallerWindow):
         self.pages.setCurrentWidget(self.progressPage)
         self.clock.boost(0.6)
         self.busy = True
+        if self.worker is not None:
+            self.worker.deleteLater()
         self.worker = StepWorker(self.session.run, self)
         self.worker.progressed.connect(self._on_progress)
         self.worker.succeeded.connect(self._on_success)
@@ -320,6 +322,9 @@ class UninstallWindow(InstallerWindow):
     def closeEvent(self, event):
         if self.busy:
             event.ignore()      # deleting files: there is nothing safe to cancel
+            return
+        if self.worker is not None and self.worker.isRunning():
+            event.ignore()
             return
         if not self.succeeded:
             self.finished.emit(False)

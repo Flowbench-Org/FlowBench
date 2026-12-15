@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 from pathlib import Path
 import ssl
@@ -87,7 +88,8 @@ class ControllerClient:
         return self.call("GET", "/v1/controller/agents").get("agents", [])
 
     def send(self, agent_id, command):
-        return self.call("POST", f"/v1/controller/agents/{agent_id}/commands", {"command": command})
+        encoded = quote(str(agent_id), safe="")
+        return self.call("POST", f"/v1/controller/agents/{encoded}/commands", {"command": command})
 
     def provision_agent(self, name, agent_id=""):
         """Create a persistent agent credential on the Hub."""
@@ -187,13 +189,23 @@ class RelayControllerClient:
     def _ensure_connected(self):
         with self._connect_lock:
             if self._client is None:
-                self._client = self._build_client()
-                self._client.connect_async(
-                    self.config["broker"], self.config["port"], keepalive=30
-                )
-                self._client.loop_start()
+                client = self._build_client()
+                try:
+                    client.connect_async(
+                        self.config["broker"], self.config["port"], keepalive=30
+                    )
+                    client.loop_start()
+                except Exception:
+                    try:
+                        client.loop_stop()
+                    except Exception:
+                        pass
+                    raise
+                self._client = client
+            client = self._client
         if not self._connected.wait(self.timeout):
             raise AgentControlError("relay connection timed out")
+        return client
 
     def list_agents(self):
         self._ensure_connected()
@@ -211,7 +223,7 @@ class RelayControllerClient:
         return sorted(result, key=lambda item: item["agent_id"])
 
     def send(self, agent_id, command):
-        self._ensure_connected()
+        client = self._ensure_connected()
         clean_id = str(agent_id or "").strip()
         if not clean_id:
             raise ValueError("agent_id is required")
@@ -222,7 +234,7 @@ class RelayControllerClient:
             "created_at": time.time(),
             "command": dict(command or {}),
         })
-        info = self._client.publish(
+        info = client.publish(
             relay_topic(self.config["relay_id"], "commands", clean_id),
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             qos=1,

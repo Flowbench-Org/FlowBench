@@ -41,7 +41,13 @@ def normalize_host(target: str) -> str:
         _ = parsed.port
     except ValueError:
         return ""
-    return host.rstrip(".").lower().strip()
+    host = host.rstrip(".").lower().strip()
+    if ":" in host:
+        try:
+            host = str(ipaddress.ip_address(host)).lower()
+        except ValueError:
+            return ""
+    return host
 
 
 def build_http_url(target: str, host: str, port: int, protocol: str) -> str:
@@ -102,24 +108,26 @@ def add_authorized(host: str, note: str = "") -> bool:
     """
     if not host:
         return False
-    if is_authorized(host):
-        return True
-    items = list(settings.authorized)
-    items.append({"id": uuid.uuid4().hex[:8], "host": host,
-                  "note": note, "ts": time.time()})
-    if not settings.set("authorized", items):
-        log.error(L(f"授权目标保存失败: {host}", f"Failed to save authorized target: {host}"))
-        return False
+    with settings._lock:
+        if is_authorized(host):
+            return True
+        items = list(settings.authorized)
+        items.append({"id": uuid.uuid4().hex[:8], "host": host,
+                      "note": note, "ts": time.time()})
+        if not settings.set("authorized", items):
+            log.error(L(f"授权目标保存失败: {host}", f"Failed to save authorized target: {host}"))
+            return False
     log.info(L(f"新增授权目标: {host}", f"Target authorized: {host}"))
     return True
 
 
 def remove_authorized(host: str):
-    items = [a for a in settings.authorized if a.get("host") != host]
-    if not settings.set("authorized", items):
-        log.error(L(f"授权目标移除保存失败: {host}",
-                    f"Failed to persist target authorization removal: {host}"))
-        return False
+    with settings._lock:
+        items = [a for a in settings.authorized if a.get("host") != host]
+        if not settings.set("authorized", items):
+            log.error(L(f"授权目标移除保存失败: {host}",
+                        f"Failed to persist target authorization removal: {host}"))
+            return False
     log.info(L(f"移除授权目标: {host}", f"Target authorization removed: {host}"))
     return True
 

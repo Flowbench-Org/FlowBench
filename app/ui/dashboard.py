@@ -8,18 +8,25 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, PrimaryPushButton,
 
 from app.services.monitor import monitor
 from app.services.stress import engine
-from app.ui.charts import ACCENT, GREEN, PURPLE, HoverChart
+from app.ui.charts import ACCENT, GREEN, PURPLE, HoverChart, adaptive_color_hex
 from app.ui.i18n import L
 
 
 def _usage_color(pct: float) -> str:
-    """根据使用率返回进度条颜色（绿→黄→红）。"""
+    """根据使用率与深浅主题返回符合 WCAG AA 对比度的状态颜色（绿→黄→红）。"""
+    if isDarkTheme():
+        if pct < 60:
+            return "#6CCB5F"
+        elif pct < 85:
+            return "#FCE100"
+        else:
+            return "#FF99A4"
     if pct < 60:
-        return "#107C10"   # 绿色
+        return "#0F7B0F"
     elif pct < 85:
-        return "#F2B010"  # 黄色
+        return "#9D5D00"
     else:
-        return "#D13438"   # 红色
+        return "#C42B1C"
 
 
 def _bar_bg_color() -> str:
@@ -31,19 +38,11 @@ def _bar_bg_color() -> str:
 
 
 def _subtle_text_color() -> str:
-    """次要文字颜色，根据主题返回。"""
+    """次要文字颜色，根据主题返回（满足 WCAG AA 对比度）。"""
     if isDarkTheme():
-        return "#999"
+        return "#A8A8A8"
     else:
-        return "#8A8A8A"
-
-
-def _title_text_color() -> str:
-    """标题次文字颜色，根据主题返回。"""
-    if isDarkTheme():
-        return "#888"
-    else:
-        return "#6E6E6E"
+        return "#5E5E5E"
 
 
 class StatCard(SimpleCardWidget):
@@ -51,28 +50,29 @@ class StatCard(SimpleCardWidget):
 
     def __init__(self, title, unit="", color=ACCENT, parent=None):
         super().__init__(parent)
+        self._base_color = color
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
         lay.setSpacing(6)
         # 标题 - 使用 qfluentwidgets 的 CaptionLabel 自动适配主题
         self.titleLabel = CaptionLabel(title, self)
         lay.addWidget(self.titleLabel)
-        # 大数值 - 用 QLabel 但设置显眼的颜色（在两种主题下都可见）
+        # 大数值 - 随深浅色主题自动适配对比度
         self.value = QLabel("--", self)
-        self.value.setStyleSheet(
-            f"font-size:32px; font-weight:700; color:{color}; background:transparent;")
         lay.addWidget(self.value)
         # 单位
         self.unit = QLabel(unit, self)
-        self.unit.setStyleSheet(
-            f"font-size:12px; color:{_subtle_text_color()}; background:transparent;")
         lay.addWidget(self.unit)
         lay.addStretch(1)
         self.setMinimumHeight(120)
-        # 主题切换时刷新次要文字颜色（初始化时写死会残留旧主题的颜色）
+        self._refresh_theme_colors()
+        # 主题切换时刷新数值与次要文字颜色
         qconfig.themeChanged.connect(self._refresh_theme_colors)
 
     def _refresh_theme_colors(self, *_):
+        val_color = adaptive_color_hex(self._base_color)
+        self.value.setStyleSheet(
+            f"font-size:32px; font-weight:700; color:{val_color}; background:transparent;")
         self.unit.setStyleSheet(
             f"font-size:12px; color:{_subtle_text_color()}; background:transparent;")
 
@@ -86,7 +86,7 @@ class PercentCard(SimpleCardWidget):
     def __init__(self, title, color=ACCENT, parent=None):
         super().__init__(parent)
         self._base_color = color
-        self._cur_color = color
+        self._last_pct = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
         lay.setSpacing(8)
@@ -97,8 +97,6 @@ class PercentCard(SimpleCardWidget):
 
         # 大百分比数字
         self.valueLabel = QLabel("-- %", self)
-        self.valueLabel.setStyleSheet(
-            f"font-size:36px; font-weight:700; color:{color}; background:transparent;")
         lay.addWidget(self.valueLabel)
 
         # 进度条
@@ -107,24 +105,30 @@ class PercentCard(SimpleCardWidget):
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(6)
-        self._apply_bar_style(color)
         lay.addWidget(self.bar)
 
         # 详细信息
         self.detailLabel = QLabel("", self)
-        self.detailLabel.setStyleSheet(
-            f"font-size:12px; color:{_subtle_text_color()}; background:transparent;")
         lay.addWidget(self.detailLabel)
 
         lay.addStretch(1)
         self.setMinimumHeight(150)
-        # 主题切换时刷新次要文字颜色（初始化时写死会残留旧主题的颜色）
+        self._refresh_theme_colors()
+        # 主题切换时刷新数值、进度条与次要文字颜色
         qconfig.themeChanged.connect(self._refresh_theme_colors)
 
+    def _current_color(self) -> str:
+        if self._last_pct is None:
+            return adaptive_color_hex(self._base_color)
+        return _usage_color(self._last_pct)
+
     def _refresh_theme_colors(self, *_):
+        c = self._current_color()
+        self.valueLabel.setStyleSheet(
+            f"font-size:36px; font-weight:700; color:{c}; background:transparent;")
         self.detailLabel.setStyleSheet(
             f"font-size:12px; color:{_subtle_text_color()}; background:transparent;")
-        self._apply_bar_style(self._cur_color)
+        self._apply_bar_style(c)
 
     def _apply_bar_style(self, color: str):
         bg = _bar_bg_color()
@@ -143,8 +147,8 @@ class PercentCard(SimpleCardWidget):
     def set_percent(self, pct: float, detail: str = ""):
         """设置百分比（0-100）和详情文字。"""
         pct = max(0.0, min(100.0, pct))
+        self._last_pct = pct
         c = _usage_color(pct)
-        self._cur_color = c
         self.valueLabel.setText(f"{pct:.1f} %")
         self.valueLabel.setStyleSheet(
             f"font-size:36px; font-weight:700; color:{c}; background:transparent;")
@@ -270,6 +274,8 @@ class DashboardView(ScrollArea):
             return
         self._metrics_single_column = single
         grid = self._metrics_grid
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 0 if single else 1)
         for card in self._metric_cards:
             grid.removeWidget(card)
         for index, card in enumerate(self._metric_cards):
@@ -297,16 +303,19 @@ class DashboardView(ScrollArea):
         success = int(self._number(d.get("success")))
         fail = int(self._number(d.get("fail")))
         target_count = len(d.get("targets") or [])
-        self.testStateTitle.setText(L("当前测试", "Current Test"))
+        is_paused = bool(d.get("paused"))
+        self.testStateTitle.setText(L("当前测试（已暂停）", "Current Test (Paused)") if is_paused else L("当前测试", "Current Test"))
+        prefix_zh = "已暂停 · " if is_paused else ""
+        prefix_en = "Paused · " if is_paused else ""
         if target_count:
             self.testStateDetail.setText(L(
-                f"{target_count} 个目标 · 进度 {progress:.0f}% · QPS {qps:.1f} · 成功 {success} / 失败 {fail}",
-                f"{target_count} target(s) · {progress:.0f}% · {qps:.1f} QPS · {success} ok / {fail} failed",
+                f"{prefix_zh}{target_count} 个目标 · 进度 {progress:.0f}% · QPS {qps:.1f} · 成功 {success} / 失败 {fail}",
+                f"{prefix_en}{target_count} target(s) · {progress:.0f}% · {qps:.1f} QPS · {success} ok / {fail} failed",
             ))
         else:
             self.testStateDetail.setText(L(
-                f"进度 {progress:.0f}% · QPS {qps:.1f} · 成功 {success} / 失败 {fail}",
-                f"{progress:.0f}% · {qps:.1f} QPS · {success} ok / {fail} failed",
+                f"{prefix_zh}进度 {progress:.0f}% · QPS {qps:.1f} · 成功 {success} / 失败 {fail}",
+                f"{prefix_en}{progress:.0f}% · {qps:.1f} QPS · {success} ok / {fail} failed",
             ))
 
     def _on_test_report(self, report):

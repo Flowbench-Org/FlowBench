@@ -351,11 +351,13 @@ class MarketClient(QObject):
     def _install_work(self, entry: dict):
         pid = entry.get("id", "?")
         if not is_valid_market_plugin_id(pid):
-            self.download_failed.emit(str(pid), "invalid plugin id")
+            from app.ui.i18n import L
+            self.download_failed.emit(str(pid), L("无效的插件 ID", "Invalid plugin ID"))
             return
         expect = str(entry.get("sha256") or "").strip().lower()
         if re.fullmatch(r"[0-9a-f]{64}", expect) is None:
-            self.download_failed.emit(pid, "missing or invalid sha256")
+            from app.ui.i18n import L
+            self.download_failed.emit(pid, L("缺少或无效的 SHA-256 校验和", "Missing or invalid SHA-256 checksum"))
             return
         # 相对路径是仓库 marketplace 目录里的文件：先走 jsDelivr，再走 GitHub；
         # 也可填完整 URL。每个来源都强制 sha256 校验，不匹配就换下一个来源。

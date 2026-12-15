@@ -3,34 +3,38 @@ import json
 import os
 import sys
 
-from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QPropertyAnimation, QEasingCurve, Property
+from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QPropertyAnimation, QEasingCurve, Property, QEventLoop
 from PySide6.QtGui import (QPainter, QPixmap, QFont, QColor, QBrush,
-                            QLinearGradient, QRadialGradient, QPainterPath,
-                            QRegion)
-from PySide6.QtWidgets import QApplication, QSplashScreen
+                            QLinearGradient, QRadialGradient, QPainterPath)
+from PySide6.QtWidgets import QApplication, QWidget
 
-from app.services.updater import APP_VERSION
+from app.services.version import APP_VERSION
 from app.ui.i18n import L
 
 SPLASH_W = 520
 SPLASH_H = 380
 RADIUS = 18
+_LOGO_CACHE = {}
 
 
 def _read_saved_theme() -> bool:
     """快速读取保存的主题设置。返回True=深色。"""
-    try:
-        root = os.environ.get("APPDATA", os.path.expanduser("~"))
-        path = os.path.join(root, "FlowBench", "settings.json")
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            # Treat only the explicit dark value as dark.  A corrupted or
-            # future theme value should fall back to the same light default as
-            # AppSettings, rather than unexpectedly flashing a dark splash.
-            return data.get("theme") == "dark"
-    except Exception:
-        pass
+    import tempfile
+    candidates = [
+        os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FlowBench", "settings.json"),
+        os.path.join(tempfile.gettempdir(), "FlowBench", "settings.json"),
+    ]
+    for path in candidates:
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                # Treat only the explicit dark value as dark.  A corrupted or
+                # future theme value should fall back to the same light default as
+                # AppSettings, rather than unexpectedly flashing a dark splash.
+                return data.get("theme") == "dark"
+        except Exception:
+            continue
     return False  # 默认浅色
 
 
@@ -67,9 +71,9 @@ def _render_content(progress=0.0, status_text="", shimmer_pos=-0.3, dark=True) -
         name_color = QColor(255, 255, 255)
         sub_color = QColor(130, 140, 165)
         track_color = QColor(255, 255, 255, 22)
-        pct_color = QColor(110, 120, 145)
-        status_color = QColor(170, 180, 200)
-        ver_color = QColor(90, 100, 120)
+        pct_color = QColor(150, 160, 185)
+        status_color = QColor(180, 190, 210)
+        ver_color = QColor(150, 160, 185)
         icon_color = QColor(0, 120, 212)
         fill_start = QColor(0, 150, 255)
         fill_end = QColor(0, 110, 215)
@@ -85,9 +89,9 @@ def _render_content(progress=0.0, status_text="", shimmer_pos=-0.3, dark=True) -
         name_color = QColor(30, 35, 50)
         sub_color = QColor(100, 110, 130)
         track_color = QColor(0, 0, 0, 15)
-        pct_color = QColor(130, 135, 150)
+        pct_color = QColor(95, 105, 125)
         status_color = QColor(70, 80, 100)
-        ver_color = QColor(160, 165, 180)
+        ver_color = QColor(105, 115, 135)
         icon_color = QColor(0, 120, 212)
         fill_start = QColor(0, 140, 255)
         fill_end = QColor(0, 100, 200)
@@ -125,27 +129,30 @@ def _render_content(progress=0.0, status_text="", shimmer_pos=-0.3, dark=True) -
     p.setBrush(QBrush(line_grad))
     p.drawRect(12, 2, w - 24, 1)
 
-    # Logo
+    # Logo（按路径缓存缩放结果，避免每帧从磁盘重复解码 1024x1024 PNG）
     logo_path = _resource_path("app_logo_dark.png" if dark else "app_logo.png")
     logo_drawn = False
-    if os.path.exists(logo_path):
+    logo_size = 110
+    scaled = _LOGO_CACHE.get(logo_path)
+    if scaled is None and os.path.exists(logo_path):
         try:
             logo = QPixmap(logo_path)
             if not logo.isNull():
-                logo_size = 110
                 scaled = logo.scaled(logo_size, logo_size,
                                      Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                logo_y = 50
-                p.drawPixmap(int((w - scaled.width()) / 2), logo_y, scaled)
-                logo_drawn = True
+                _LOGO_CACHE[logo_path] = scaled
         except Exception:
-            pass
+            scaled = None
+    if scaled is not None and not scaled.isNull():
+        logo_y = 50
+        p.drawPixmap(int((w - scaled.width()) / 2), logo_y, scaled)
+        logo_drawn = True
 
     if not logo_drawn:
         icon_font = QFont("Segoe UI", 58, QFont.Bold)
         p.setFont(icon_font)
         p.setPen(icon_color)
-        p.drawText(0, 45, w, 130, Qt.AlignCenter, "N")
+        p.drawText(0, 45, w, 130, Qt.AlignCenter, "F")
         name_y = 190
     else:
         name_y = 180
@@ -220,49 +227,51 @@ def _render_content(progress=0.0, status_text="", shimmer_pos=-0.3, dark=True) -
     pct_font = QFont("Segoe UI", 9)
     p.setFont(pct_font)
     p.setPen(pct_color)
-    p.drawText(bar_margin_x, bar_y - 20, bar_width, 16,
-               Qt.AlignRight, f"{int(progress)}%")
+    p.drawText(bar_margin_x, bar_y - 24, bar_width, 20,
+               Qt.AlignRight | Qt.AlignVCenter, f"{int(progress)}%")
 
-    # 状态文字
+    # 状态文字（右侧预留百分比宽度，避免长文本重叠）
     if status_text:
         status_font = QFont("Segoe UI", 9)
         p.setFont(status_font)
         p.setPen(status_color)
-        p.drawText(bar_margin_x, bar_y - 20, bar_width, 16,
-                   Qt.AlignLeft, status_text)
+        p.drawText(bar_margin_x, bar_y - 24, max(0, bar_width - 46), 20,
+                   Qt.AlignLeft | Qt.AlignVCenter, status_text)
 
     # 版本号
     ver_font = QFont("Segoe UI", 8)
     p.setFont(ver_font)
     p.setPen(ver_color)
-    p.drawText(0, h - 22, w - 18, 16, Qt.AlignRight, f"v{APP_VERSION}")
+    p.drawText(0, h - 24, w - 18, 18, Qt.AlignRight | Qt.AlignVCenter, f"v{APP_VERSION}")
 
     p.end()
     return pm
 
 
-class SplashScreen(QSplashScreen):
-    """带品牌 Logo、进度条和加载状态文字的圆角启动画面，支持深色/浅色主题。"""
+class SplashScreen(QWidget):
+    """带品牌 Logo、进度条和加载状态文字的圆角启动画面，支持深色/浅色主题。
+
+    继承 QWidget（而非 QSplashScreen）+ WA_TranslucentBackground：
+    一方面避免 Qt6 Windows 下 QSplashScreen.show() 额外的 ~1s 阻塞，
+    另一方面借助 Alpha 通道获得更平滑的抗锯齿圆角边缘。
+    """
 
     def __init__(self, dark=True):
+        super().__init__(None)
         self._dark = dark
         self._progress = 0.0
         self._target_progress = 0
         self._status_text = ""
         self._shimmer_pos = -0.3
         self._main_win = None
+        self._pixmap = _render_content(self._progress, self._status_text, self._shimmer_pos, self._dark)
 
-        initial_pm = _render_content(self._progress, self._status_text, self._shimmer_pos, self._dark)
-        super().__init__(initial_pm)
-
-        # 设置窗口标志：无边框 + 始终在最前
+        self.setFixedSize(SPLASH_W, SPLASH_H)
+        # 设置窗口标志：无边框 + 始终在最前 + SplashScreen（不占任务栏）
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.SplashScreen)
-        # 启用透明背景，实现圆角效果
+        # 启用透明背景，直接由 QPainter 抗锯齿绘制圆角
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, False)
-
-        # 设置圆角蒙版，让窗口本身就是圆角形状
-        self._update_mask()
 
         # 居中到屏幕
         screen = QApplication.primaryScreen()
@@ -273,10 +282,29 @@ class SplashScreen(QSplashScreen):
                 (sg.height() - SPLASH_H) // 2 + sg.y()
             )
 
-        # 流光动画定时器
+        # 流光动画定时器（30fps；在 show() 之后再启动，避免首次显示前陷入重绘队列）
         self._shimmer_timer = QTimer(self)
         self._shimmer_timer.timeout.connect(self._on_tick)
-        self._shimmer_timer.start(16)
+        self._updating_pixmap = False
+        self._closed = False
+
+    def setPixmap(self, pm: QPixmap):
+        self._pixmap = pm
+        self.update()
+
+    def pixmap(self) -> QPixmap:
+        return self._pixmap
+
+    def paintEvent(self, event):
+        if not self._pixmap.isNull():
+            p = QPainter(self)
+            p.drawPixmap(0, 0, self._pixmap)
+            p.end()
+
+    def start_animation(self):
+        """启动流光扫光动画（仅在窗口可见后调用）。"""
+        if not self._closed and not self._shimmer_timer.isActive():
+            self._shimmer_timer.start(33)
 
     def set_dark(self, dark: bool):
         """切换主题（深色/浅色），立即重绘。"""
@@ -284,33 +312,30 @@ class SplashScreen(QSplashScreen):
             self._dark = dark
             self._update_pixmap()
 
-    def _update_mask(self):
-        """设置窗口圆角蒙版，让窗口四角真正透明。"""
-        path = QPainterPath()
-        path.addRoundedRect(0, 0, SPLASH_W, SPLASH_H, RADIUS, RADIUS)
-        region = QRegion(path.toFillPolygon().toPolygon())
-        self.setMask(region)
-
-    def resizeEvent(self, event):
-        """窗口大小变化时更新蒙版。"""
-        super().resizeEvent(event)
-        self._update_mask()
-
     def _on_tick(self):
         """每一帧更新流光位置并重绘。"""
-        self._shimmer_pos += 0.012
+        if self._closed or not self.isVisible():
+            return
+        self._shimmer_pos += 0.024
         if self._shimmer_pos > 1.3:
             self._shimmer_pos = -0.3
         self._update_pixmap()
 
     def _update_pixmap(self):
-        """更新显示的 pixmap。"""
-        pm = _render_content(self._progress, self._status_text, self._shimmer_pos, self._dark)
-        self.setPixmap(pm)
-        QApplication.processEvents()
+        """更新显示的 pixmap。禁止在此调用 processEvents，否则会触发定时器重入风暴。"""
+        if self._closed or self._updating_pixmap:
+            return
+        self._updating_pixmap = True
+        try:
+            pm = _render_content(self._progress, self._status_text, self._shimmer_pos, self._dark)
+            self.setPixmap(pm)
+        finally:
+            self._updating_pixmap = False
 
-    def set_progress(self, percent: int, text: str = ""):
-        """设置进度条百分比和状态文字，带平滑动画。"""
+    def set_progress(self, percent: int, text: str = "", *, flush: bool = True):
+        """设置进度条百分比和状态文字，并立即刷新启动画面。"""
+        if self._closed:
+            return
         self._target_progress = max(0, min(100, percent))
         if text:
             self._status_text = text
@@ -318,8 +343,17 @@ class SplashScreen(QSplashScreen):
         if not hasattr(self, '_prog_anim') or self._prog_anim is None:
             self._prog_anim = QPropertyAnimation(self, b"_progress_val", self)
             self._prog_anim.setEasingCurve(QEasingCurve.OutCubic)
-            self._prog_anim.setDuration(400)
+            self._prog_anim.setDuration(220)
             self._prog_anim.valueChanged.connect(lambda _: self._update_pixmap())
+        # 先推进部分进度并立即绘制当前文字，避免在同步耗时操作前界面停留在 0%
+        if self._progress < self._target_progress:
+            self._progress = max(self._progress, self._target_progress - 4.0)
+        else:
+            self._progress = float(self._target_progress)
+        self._update_pixmap()
+        self.repaint()
+        if flush:
+            QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
         self._prog_anim.stop()
         self._prog_anim.setStartValue(self._progress)
         self._prog_anim.setEndValue(float(self._target_progress))
@@ -337,6 +371,7 @@ class SplashScreen(QSplashScreen):
         """兼容旧接口：仅更新文字。"""
         self._status_text = text
         self._update_pixmap()
+        self.repaint()
 
     def finish_with_window(self, main_window):
         """记录主窗口引用，准备关闭。"""
@@ -344,6 +379,7 @@ class SplashScreen(QSplashScreen):
 
     def finish_splash(self):
         """完成启动：关闭启动画面（主窗口由调用方负责显示）。"""
+        self._closed = True
         self._shimmer_timer.stop()
         if hasattr(self, '_prog_anim') and self._prog_anim and self._prog_anim.state() == QPropertyAnimation.Running:
             self._prog_anim.stop()
@@ -356,5 +392,7 @@ def create_splash(dark=None) -> SplashScreen:
         dark = _read_saved_theme()
     splash = SplashScreen(dark=dark)
     splash.show()
-    QApplication.processEvents()
+    splash.repaint()
+    QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+    splash.start_animation()
     return splash

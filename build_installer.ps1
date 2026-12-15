@@ -20,7 +20,7 @@ function Invoke-Checked($Label) {
 # Check everything up front so a missing tool fails in seconds, not after
 # several minutes of PyInstaller.
 Write-Host "==> Checking build tools"
-$version = Get-Version (Join-Path (Join-Path "app" "services") "updater.py") '^APP_VERSION = "([^"]+)"'
+$version = Get-Version (Join-Path (Join-Path "app" "services") "version.py") '^APP_VERSION = "([^"]+)"'
 
 python -m PyInstaller --version | Out-Null
 if ($LASTEXITCODE -ne 0) {

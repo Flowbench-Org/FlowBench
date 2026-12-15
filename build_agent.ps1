@@ -25,7 +25,7 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
         Write-Warning "cargo not found; building without the native engine (Python worker will be used)."
     }
 }
-foreach ($spec in @("Agent.spec", "Hub.spec", "AgentCtl.spec")) {
+foreach ($spec in @("Agent.spec", "Hub.spec", "AgentCtl.spec", "MCP.spec")) {
     python -m PyInstaller --clean --noconfirm $spec
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $spec (exit code $LASTEXITCODE)." }
 }

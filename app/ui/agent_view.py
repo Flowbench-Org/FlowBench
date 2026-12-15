@@ -30,7 +30,7 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, Compact
                             MessageBox, MessageBoxBase,
                             InfoBarPosition, LineEdit, PasswordLineEdit,
                             PrimaryPushButton, PushButton, ScrollArea, SearchLineEdit,
-                            SimpleCardWidget, StrongBodyLabel, SubtitleLabel,
+                            SimpleCardWidget, StrongBodyLabel, SubtitleLabel, SwitchButton,
                             getFont, isDarkTheme, setCustomStyleSheet, themeColor, Theme)
 
 from agent.transport import number_text
@@ -172,6 +172,8 @@ def refusal_text(error) -> str:
         "protocol": L("节点不支持这个协议", "the agent does not support this protocol"),
         "target": L("目标不在节点的授权列表里", "the target is not on the agent's allow-list"),
         "busy": L("节点上已经有任务在运行", "a job is already running on the agent"),
+        "pause_unsupported": L("节点当前引擎不支持暂停/恢复（请升级节点或原生引擎）",
+                               "the agent engine does not support pause/resume (update the agent or native engine)"),
     }[kind]
     if asked and limit:
         return L(f"{reason}（{asked} > {limit}）", f"{reason} ({asked} > {limit})")
@@ -396,6 +398,7 @@ class AgentRow(QWidget):
         painter.drawText(QRectF(text_left, 31, text_width, 18),
                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                          QFontMetrics(detail_font).elidedText(self.details, Qt.TextElideMode.ElideMiddle, text_width))
+        painter.end()
 
 
 class AgentSelectionDialog(MessageBoxBase):
@@ -695,6 +698,22 @@ class GenerateNodeDialog(MessageBoxBase):
         self.limitsHint.setWordWrap(True)
         self.viewLayout.addWidget(self.limitsHint)
 
+        autostart_row = QHBoxLayout()
+        autostart_row.setSpacing(10)
+        autostart_row.addWidget(BodyLabel(L("服务器开机自启", "Start server on boot"), self.widget))
+        autostart_row.addStretch(1)
+        self.autoStartSwitch = SwitchButton(self.widget)
+        self.autoStartSwitch.setChecked(False)
+        autostart_row.addWidget(self.autoStartSwitch)
+        self.viewLayout.addLayout(autostart_row)
+        self.autoStartHint = CaptionLabel(L(
+            "开启后，安装包会包含开机自启配置：首次运行启动脚本会自动注册开机自启（Linux 自动安装 systemd 服务或 crontab @reboot，Windows 自动注册开机计划任务/启动项），并附带卸载自启脚本。",
+            "When enabled, the bundle includes boot auto-start: running the start script registers auto-start automatically "
+            "(systemd service or crontab @reboot on Linux; Task Scheduler or Startup entry on Windows) and includes an uninstall script."),
+            self.widget)
+        self.autoStartHint.setWordWrap(True)
+        self.viewLayout.addWidget(self.autoStartHint)
+
         output_row = QHBoxLayout()
         output_row.addWidget(BodyLabel(L("保存位置", "Save location"), self.widget))
         self.outputEdit = LineEdit(self.widget)
@@ -769,6 +788,9 @@ class GenerateNodeDialog(MessageBoxBase):
 
     def output_path(self):
         return self.outputEdit.text().strip()
+
+    def auto_start(self):
+        return bool(self.autoStartSwitch.isChecked())
 
 
 class AgentView(ScrollArea):
@@ -906,9 +928,15 @@ class AgentView(ScrollArea):
         buttons = QHBoxLayout()
         self.runBtn = PrimaryPushButton(L("在服务器启动", "Start on server"), control)
         self.runBtn.clicked.connect(self.run_job)
+        self.pauseBtn = PushButton(L("暂停", "Pause"), control)
+        self.pauseBtn.clicked.connect(self.pause_job)
+        self.resumeBtn = PushButton(L("继续", "Resume"), control)
+        self.resumeBtn.clicked.connect(self.resume_job)
         self.stopBtn = PushButton(L("停止服务器任务", "Stop server job"), control)
         self.stopBtn.clicked.connect(self.stop_job)
         buttons.addWidget(self.runBtn)
+        buttons.addWidget(self.pauseBtn)
+        buttons.addWidget(self.resumeBtn)
         buttons.addWidget(self.stopBtn)
         buttons.addStretch(1)
         form.addLayout(buttons)
@@ -974,6 +1002,9 @@ class AgentView(ScrollArea):
         widgets = getattr(self, "_status_widgets", None)
         if grid is None or widgets is None:
             return
+        if getattr(self, "_status_grid_columns", None) == columns:
+            return
+        self._status_grid_columns = columns
         for widget in widgets:
             grid.removeWidget(widget)
         for index, widget in enumerate(widgets):
@@ -1099,6 +1130,7 @@ class AgentView(ScrollArea):
             return
 
         limits = dialog.limits()
+        auto_start = dialog.auto_start()
         self.generateBtn.setEnabled(False)
         if dialog.connection_mode() == "relay":
             relay_url = url if use_existing_relay else (
@@ -1106,7 +1138,7 @@ class AgentView(ScrollArea):
             )
             controller_token = token if use_existing_relay else secrets.token_urlsafe(32)
             self._async("generate_relay", lambda: self._generate_relay_package(
-                name, relay_url, controller_token, str(output_path), limits))
+                name, relay_url, controller_token, str(output_path), limits, auto_start=auto_start))
             return
         if has_hub:
             try:
@@ -1116,7 +1148,7 @@ class AgentView(ScrollArea):
                 self._show_error(str(exc))
                 return
             self._async("generate", lambda: self._provision_and_package(
-                client, name, str(output_path), limits, hub_url=url))
+                client, name, str(output_path), limits, hub_url=url, auto_start=auto_start))
             return
 
         public_address = dialog.server_address()
@@ -1127,7 +1159,7 @@ class AgentView(ScrollArea):
             self._show_error(str(exc))
             return
         self._async("generate_offline", lambda: self._generate_all_in_one_package(
-            name, host, port, str(output_path), limits))
+            name, host, port, str(output_path), limits, auto_start=auto_start))
 
     @staticmethod
     def _normalize_public_hub(value):
@@ -1203,7 +1235,244 @@ class AgentView(ScrollArea):
             f"{limits['max_duration']} s per job and {limits['max_threads']} threads. To change them, "
             "edit max_rate, max_duration and max_threads in agent.json on the server, then restart the agent.")
 
-    def _generate_all_in_one_package(self, name, public_host, public_port, output, limits=None):
+    @staticmethod
+    def _safe_service_suffix(agent_id: str) -> str:
+        clean = re.sub(r"[^A-Za-z0-9_-]+", "-", str(agent_id or "").strip()).strip("-")
+        return (clean[:48] or "node").lower()
+
+    @classmethod
+    def _autostart_note(cls, agent_id: str, *, all_in_one: bool = False) -> str:
+        suffix = cls._safe_service_suffix(agent_id)
+        svc_linux = f"flowbench-{suffix}"
+        task_win = f"FlowBench-{suffix}"
+        entry_sh = "start-all.sh" if all_in_one else "start-agent.sh"
+        entry_cmd = "start-all.cmd" if all_in_one else "start-agent.cmd"
+        return "\n\n" + L(
+            f"开机自启（已启用）：\n"
+            f"- Windows：运行 {entry_cmd}（或直接运行 install-autostart.cmd）会自动注册开机自启"
+            f"（管理员运行时创建系统启动任务 {task_win}，普通用户创建登录自启任务/启动项）；"
+            f"需要取消时运行 uninstall-autostart.cmd。\n"
+            f"- Linux：运行 ./{entry_sh}（或直接运行 ./install-autostart.sh）会自动注册并启动 "
+            f"systemd 服务 {svc_linux}（无 systemd 时写入 crontab @reboot）；"
+            f"需要取消时运行 ./uninstall-autostart.sh。",
+            f"Start on boot (enabled):\n"
+            f"- Windows: running {entry_cmd} (or install-autostart.cmd) registers auto-start automatically "
+            f"(an ONSTART scheduled task {task_win} when run as administrator, or a logon task / Startup entry otherwise); "
+            f"run uninstall-autostart.cmd to remove it.\n"
+            f"- Linux: running ./{entry_sh} (or ./install-autostart.sh) installs and starts the systemd service "
+            f"{svc_linux} (or falls back to a crontab @reboot entry); run ./uninstall-autostart.sh to remove it.",
+        )
+
+    @classmethod
+    def _autostart_scripts(cls, agent_id: str, display_name: str, *,
+                           linux_entry: str, windows_entry: str):
+        """Return ``(win_install, win_uninstall, linux_install, linux_uninstall)``."""
+        suffix = cls._safe_service_suffix(agent_id)
+        svc_linux = f"flowbench-{suffix}"
+        task_win = f"FlowBench-{suffix}"
+        safe_desc = re.sub(r"[\r\n\"`$\\]+", " ", str(display_name or agent_id)).strip()[:64] or suffix
+
+        win_install = f'''@echo off
+setlocal
+set "BASE_DIR=%~dp0"
+set "TASK_NAME={task_win}"
+set "ENTRY_CMD={windows_entry}"
+set "QUIET=0"
+if /I "%~1"=="--quiet" set "QUIET=1"
+
+(
+echo @echo off
+echo set "FLOWBENCH_FROM_AUTOSTART=1"
+echo cd /d "%~dp0"
+echo call "%~dp0%ENTRY_CMD%"
+) > "%BASE_DIR%run-autostart.cmd"
+
+(
+echo Set shell = CreateObject("WScript.Shell"^)
+echo shell.Run "cmd.exe /c """ ^& "%BASE_DIR%run-autostart.cmd" ^& """", 0, False
+) > "%BASE_DIR%run-autostart.vbs"
+
+net session >nul 2>&1
+if not errorlevel 1 (
+    schtasks /Create /F /TN "%TASK_NAME%" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c \\"%BASE_DIR%run-autostart.cmd\\"" >nul 2>&1
+    if not errorlevel 1 (
+        if "%QUIET%"=="0" echo [FlowBench] Auto-start registered as Windows startup task: %TASK_NAME%
+        exit /b 0
+    )
+)
+
+schtasks /Create /F /TN "%TASK_NAME%" /SC ONLOGON /TR "wscript.exe //B \\"%BASE_DIR%run-autostart.vbs\\"" >nul 2>&1
+if not errorlevel 1 (
+    if "%QUIET%"=="0" echo [FlowBench] Auto-start registered as Windows logon task: %TASK_NAME%
+    exit /b 0
+)
+
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "%TASK_NAME%" /t REG_SZ /d "wscript.exe //B \\"%BASE_DIR%run-autostart.vbs\\"" /f >nul 2>&1
+if not errorlevel 1 (
+    if "%QUIET%"=="0" echo [FlowBench] Auto-start registered in HKCU Run: %TASK_NAME%
+    exit /b 0
+)
+
+echo [FlowBench] Warning: could not register Windows auto-start automatically.
+exit /b 1
+'''.replace("\n", "\r\n")
+
+        win_uninstall = f"""@echo off
+setlocal
+set "BASE_DIR=%~dp0"
+set "TASK_NAME={task_win}"
+schtasks /Delete /F /TN "%TASK_NAME%" >nul 2>&1
+reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "%TASK_NAME%" /f >nul 2>&1
+if exist "%BASE_DIR%run-autostart.cmd" del /f /q "%BASE_DIR%run-autostart.cmd" >nul 2>&1
+if exist "%BASE_DIR%run-autostart.vbs" del /f /q "%BASE_DIR%run-autostart.vbs" >nul 2>&1
+echo [FlowBench] Auto-start removed: %TASK_NAME%
+""".replace("\n", "\r\n")
+
+        linux_install = f"""#!/usr/bin/env bash
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+SERVICE_NAME="{svc_linux}"
+ENTRY="$DIR/{linux_entry}"
+FROM_START=0
+if [ "${{1:-}}" = "--from-start" ]; then
+    FROM_START=1
+fi
+chmod +x "$ENTRY" 2>/dev/null || true
+
+write_unit() {{
+    local wanted="$1"
+    cat <<EOF
+[Unit]
+Description=FlowBench Server Node ({safe_desc})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$DIR
+Environment=FLOWBENCH_FROM_AUTOSTART=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/env bash "$ENTRY"
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=$wanted
+EOF
+}}
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+        write_unit "multi-user.target" > "/etc/systemd/system/${{SERVICE_NAME}}.service"
+        systemctl daemon-reload
+        systemctl enable --now "${{SERVICE_NAME}}.service"
+        echo "[FlowBench] Auto-start systemd service enabled & started: ${{SERVICE_NAME}}"
+        echo "[FlowBench] Check logs: journalctl -u ${{SERVICE_NAME}} -f"
+        exit 0
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+        write_unit "multi-user.target" | sudo tee "/etc/systemd/system/${{SERVICE_NAME}}.service" >/dev/null
+        sudo systemctl daemon-reload
+        sudo systemctl enable --now "${{SERVICE_NAME}}.service"
+        echo "[FlowBench] Auto-start systemd service enabled & started: ${{SERVICE_NAME}}"
+        echo "[FlowBench] Check logs: sudo journalctl -u ${{SERVICE_NAME}} -f"
+        exit 0
+    elif systemctl --user show-environment >/dev/null 2>&1; then
+        mkdir -p "$HOME/.config/systemd/user"
+        write_unit "default.target" > "$HOME/.config/systemd/user/${{SERVICE_NAME}}.service"
+        systemctl --user daemon-reload
+        systemctl --user enable --now "${{SERVICE_NAME}}.service"
+        command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
+        echo "[FlowBench] Auto-start user systemd service enabled & started: ${{SERVICE_NAME}}"
+        echo "[FlowBench] Check logs: journalctl --user -u ${{SERVICE_NAME}} -f"
+        exit 0
+    fi
+fi
+
+if command -v crontab >/dev/null 2>&1; then
+    CRON_LINE="@reboot FLOWBENCH_FROM_AUTOSTART=1 /usr/bin/env bash \\"$ENTRY\\" >> \\"$DIR/flowbench-agent.log\\" 2>&1 & # ${{SERVICE_NAME}}"
+    EXISTING="$(crontab -l 2>/dev/null | grep -v "# ${{SERVICE_NAME}}$" || true)"
+    if [ -n "$EXISTING" ]; then
+        printf '%s\\n%s\\n' "$EXISTING" "$CRON_LINE" | crontab -
+    else
+        printf '%s\\n' "$CRON_LINE" | crontab -
+    fi
+    echo "[FlowBench] Auto-start registered in crontab (@reboot): ${{SERVICE_NAME}}"
+    if [ "$FROM_START" -eq 1 ]; then
+        exit 10
+    fi
+    FLOWBENCH_FROM_AUTOSTART=1 nohup /usr/bin/env bash "$ENTRY" >> "$DIR/flowbench-agent.log" 2>&1 &
+    echo "[FlowBench] Started in background (log: $DIR/flowbench-agent.log)"
+    exit 0
+fi
+
+echo "[FlowBench] Warning: neither systemd nor crontab is available for auto-start." >&2
+exit 1
+"""
+
+        linux_uninstall = f"""#!/usr/bin/env bash
+set -e
+SERVICE_NAME="{svc_linux}"
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    if [ -f "/etc/systemd/system/${{SERVICE_NAME}}.service" ]; then
+        if [ "$(id -u)" -eq 0 ]; then
+            systemctl disable --now "${{SERVICE_NAME}}.service" 2>/dev/null || true
+            rm -f "/etc/systemd/system/${{SERVICE_NAME}}.service"
+            systemctl daemon-reload 2>/dev/null || true
+        elif command -v sudo >/dev/null 2>&1; then
+            sudo systemctl disable --now "${{SERVICE_NAME}}.service" 2>/dev/null || true
+            sudo rm -f "/etc/systemd/system/${{SERVICE_NAME}}.service"
+            sudo systemctl daemon-reload 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$HOME/.config/systemd/user/${{SERVICE_NAME}}.service" ]; then
+        systemctl --user disable --now "${{SERVICE_NAME}}.service" 2>/dev/null || true
+        rm -f "$HOME/.config/systemd/user/${{SERVICE_NAME}}.service"
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+fi
+
+if command -v crontab >/dev/null 2>&1; then
+    EXISTING="$(crontab -l 2>/dev/null | grep -v "# ${{SERVICE_NAME}}$" || true)"
+    if [ -n "$EXISTING" ]; then
+        printf '%s\\n' "$EXISTING" | crontab -
+    else
+        crontab -r 2>/dev/null || true
+    fi
+fi
+
+echo "[FlowBench] Auto-start removed: ${{SERVICE_NAME}}"
+"""
+        return win_install, win_uninstall, linux_install, linux_uninstall
+
+    @staticmethod
+    def _inject_windows_autostart(script_cmd: str) -> str:
+        hook = (
+            'if /I not "%FLOWBENCH_FROM_AUTOSTART%"=="1" (\r\n'
+            '    if exist "%~dp0install-autostart.cmd" call "%~dp0install-autostart.cmd" --quiet\r\n'
+            ')\r\n'
+        )
+        marker = 'cd /d "%~dp0"\r\n'
+        if marker in script_cmd:
+            return script_cmd.replace(marker, marker + hook, 1)
+        return hook + script_cmd
+
+    @staticmethod
+    def _inject_linux_autostart(script_sh: str) -> str:
+        hook = (
+            'DIR="$(pwd)"\n'
+            'if [ "${FLOWBENCH_FROM_AUTOSTART:-0}" != "1" ] && [ -x "$DIR/install-autostart.sh" ]; then\n'
+            '    if "$DIR/install-autostart.sh" --from-start; then\n'
+            '        exit 0\n'
+            '    fi\n'
+            'fi\n'
+        )
+        marker = 'cd "$(dirname "$0")"\n'
+        if marker in script_sh:
+            return script_sh.replace(marker, marker + hook, 1)
+        return script_sh + "\n" + hook
+
+    def _generate_all_in_one_package(self, name, public_host, public_port, output, limits=None, auto_start=False):
         """Create a Hub plus node package without requiring an already-running Hub."""
         output = Path(output).resolve()
         limits = self._node_limits(limits)
@@ -1263,6 +1532,8 @@ timeout /t 2 /nobreak >nul
 cd agent
 FlowBench-Agent.exe --config agent.json
 """.replace("\n", "\r\n")
+            if auto_start:
+                windows_all = self._inject_windows_autostart(windows_all)
             linux_hub = """#!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")"
@@ -1310,6 +1581,8 @@ fi
 echo "FlowBench Hub ready"
 exec python3 agent/server_agent.py --config agent/agent.json
 """.replace("__FLOWBENCH_PORT__", str(public_port))
+            if auto_start:
+                linux_all = self._inject_linux_autostart(linux_all)
 
             def executable_info(content):
                 info = zipfile.ZipInfo(content[0])
@@ -1336,8 +1609,8 @@ exec python3 agent/server_agent.py --config agent/agent.json
                 bundle.writestr("linux/hub/hub.json", hub_json)
                 bundle.writestr("linux/hub/cert.pem", cert_pem)
                 bundle.writestr("linux/hub/key.pem", key_pem)
-                for source, name in agent_sources:
-                    bundle.write(source, f"linux/agent/{name}")
+                for source, rel_name in agent_sources:
+                    bundle.write(source, f"linux/agent/{rel_name}")
                 engine_bin = self._linux_engine_path(linux_root)
                 if engine_bin:
                     self._add_executable_file(bundle, engine_bin, "linux/agent/flowbench-engine")
@@ -1352,25 +1625,38 @@ exec python3 agent/server_agent.py --config agent/agent.json
                                ("linux/start-all.sh", linux_all)):
                     bundle.writestr(*executable_info(script))
 
+                if auto_start:
+                    win_inst, win_uninst, lin_inst, lin_uninst = self._autostart_scripts(
+                        agent_id, name, linux_entry="start-all.sh", windows_entry="start-all.cmd"
+                    )
+                    bundle.writestr("windows/install-autostart.cmd", win_inst)
+                    bundle.writestr("windows/uninstall-autostart.cmd", win_uninst)
+                    for script in (("linux/install-autostart.sh", lin_inst),
+                                   ("linux/uninstall-autostart.sh", lin_uninst)):
+                        bundle.writestr(*executable_info(script))
+
                 instructions = L(
                     f"FlowBench 一体化服务器节点\n\n"
                     f"控制地址：{public_url}\n\n"
-                    "Windows：解压后进入 windows，右键以管理员运行 start-all.cmd，并允许防火墙端口 8787。\n"
+                    f"Windows：解压后进入 windows，右键以管理员运行 start-all.cmd，并允许防火墙端口 {public_port}。\n"
                     "Linux 脚本会等待 Hub 健康检查通过后再启动 Agent。\n"
-                    "Linux：解压后进入 linux，执行 chmod +x start-all.sh && ./start-all.sh，并放行 TCP 8787。\n"
+                    f"Linux：解压后进入 linux，执行 chmod +x start-all.sh && ./start-all.sh，并放行 TCP {public_port}。\n"
                     "启动完成后，在本地 GUI 服务器节点页点击刷新节点。\n"
                     "本地会同时生成 .ca.pem 证书文件；不要删除它，GUI 需要它连接控制端。\n"
                     "这个包使用随机自签名证书，仅用于你自己的服务器控制面。\n"
                     "只对你拥有或取得书面授权的目标执行测试。",
                     f"FlowBench all-in-one server node\n\n"
                     f"Control URL: {public_url}\n\n"
-                    "Windows: extract, open windows, run start-all.cmd as administrator, and allow TCP 8787.\n"
-                    "Linux: extract, open linux, run chmod +x start-all.sh && ./start-all.sh, and open TCP 8787. The script waits for the Hub health check before starting the Agent.\n"
+                    f"Windows: extract, open windows, run start-all.cmd as administrator, and allow TCP {public_port}.\n"
+                    f"Linux: extract, open linux, run chmod +x start-all.sh && ./start-all.sh, and open TCP {public_port}. The script waits for the Hub health check before starting the Agent.\n"
                     "After it starts, click Refresh agents in the local GUI.\n"
                     "A .ca.pem certificate is generated beside the ZIP; keep it because the GUI needs it to connect.\n"
                     "This package uses a random self-signed certificate for your own control plane only.\n"
                     "Use only targets you own or are authorized to test.")
-                bundle.writestr("README.txt", instructions + self._limits_note(limits))
+                extra_notes = self._limits_note(limits) + (
+                    self._autostart_note(agent_id, all_in_one=True) if auto_start else ""
+                )
+                bundle.writestr("README.txt", instructions + extra_notes)
 
         ca_path = output.with_suffix(".ca.pem")
         ca_path.write_bytes(cert_pem)
@@ -1381,9 +1667,10 @@ exec python3 agent/server_agent.py --config agent/agent.json
             "hub_url": public_url,
             "controller_token": controller_token,
             "ca_file": str(ca_path),
+            "auto_start": bool(auto_start),
         }
 
-    def _generate_relay_package(self, name, relay_url, controller_token, output, limits=None):
+    def _generate_relay_package(self, name, relay_url, controller_token, output, limits=None, auto_start=False):
         """Create a standalone node package that uses the public MQTT relay."""
         output = Path(output).resolve()
         limits = self._node_limits(limits)
@@ -1415,8 +1702,11 @@ exec python3 agent/server_agent.py --config agent/agent.json
             "job_heartbeat_interval": 2,
         }
         config_json = json.dumps(agent_config, ensure_ascii=False, indent=2)
-        start_cmd = '@echo off\ncd /d "%~dp0"\nFlowBench-Agent.exe --config agent.json\n'
+        start_cmd = '@echo off\r\ncd /d "%~dp0"\r\nFlowBench-Agent.exe --config agent.json\r\n'
         start_sh = '#!/usr/bin/env bash\nset -e\ncd "$(dirname "$0")"\nexec python3 server_agent.py --config agent.json\n'
+        if auto_start:
+            start_cmd = self._inject_windows_autostart(start_cmd)
+            start_sh = self._inject_linux_autostart(start_sh)
         instructions = L(
             "FlowBench 中继服务器节点\n\n"
             "此节点通过公共 MQTT 中继连接，不需要开放 8787 控制端口。\n"
@@ -1435,8 +1725,8 @@ exec python3 agent/server_agent.py --config agent/agent.json
             bundle.write(exe, "windows/FlowBench-Agent.exe")
             bundle.writestr("windows/agent.json", config_json)
             bundle.writestr("windows/start-agent.cmd", start_cmd)
-            for path, name in zip(source_files, LINUX_AGENT_FILES):
-                bundle.write(path, f"linux/{name}")
+            for path, rel_name in zip(source_files, LINUX_AGENT_FILES):
+                bundle.write(path, f"linux/{rel_name}")
             engine_bin = self._linux_engine_path(linux_root)
             if engine_bin:
                 self._add_executable_file(bundle, engine_bin, "linux/flowbench-engine")
@@ -1446,7 +1736,22 @@ exec python3 agent/server_agent.py --config agent/agent.json
             info.create_system = 3
             info.external_attr = 0o755 << 16
             bundle.writestr(info, start_sh, compress_type=zipfile.ZIP_DEFLATED)
-            bundle.writestr("README.txt", instructions + self._limits_note(limits))
+            if auto_start:
+                win_inst, win_uninst, lin_inst, lin_uninst = self._autostart_scripts(
+                    agent_id, name, linux_entry="start-agent.sh", windows_entry="start-agent.cmd"
+                )
+                bundle.writestr("windows/install-autostart.cmd", win_inst)
+                bundle.writestr("windows/uninstall-autostart.cmd", win_uninst)
+                for rel_path, content in (("linux/install-autostart.sh", lin_inst),
+                                          ("linux/uninstall-autostart.sh", lin_uninst)):
+                    script_info = zipfile.ZipInfo(rel_path)
+                    script_info.create_system = 3
+                    script_info.external_attr = 0o755 << 16
+                    bundle.writestr(script_info, content, compress_type=zipfile.ZIP_DEFLATED)
+            extra_notes = self._limits_note(limits) + (
+                self._autostart_note(agent_id, all_in_one=False) if auto_start else ""
+            )
+            bundle.writestr("README.txt", instructions + extra_notes)
         return {
             "path": str(output),
             "agent_id": agent_id,
@@ -1454,9 +1759,10 @@ exec python3 agent/server_agent.py --config agent/agent.json
             "hub_url": relay_url,
             "controller_token": controller_token,
             "ca_file": "",
+            "auto_start": bool(auto_start),
         }
 
-    def _provision_and_package(self, client, name, output, limits=None, hub_url=None):
+    def _provision_and_package(self, client, name, output, limits=None, hub_url=None, auto_start=False):
         """Runs on a worker thread when ``hub_url`` is given; without it the
         Hub field is read, which only the GUI thread may do."""
         if hub_url is None:
@@ -1492,17 +1798,20 @@ exec python3 agent/server_agent.py --config agent/agent.json
             "2. Linux: open the linux folder, install requests, then run ./start-agent.sh.\n"
             "3. After the node is online, configure the Stress Test page locally and click Start on server.\n"
             "4. Use only targets you own or are authorized to test.")
-        start_cmd = '@echo off\ncd /d "%~dp0"\nFlowBench-Agent.exe --config agent.json\n'
+        start_cmd = '@echo off\r\ncd /d "%~dp0"\r\nFlowBench-Agent.exe --config agent.json\r\n'
         start_sh = '#!/usr/bin/env bash\nset -e\ncd "$(dirname "$0")"\nexec python3 server_agent.py --config agent.json\n'
+        if auto_start:
+            start_cmd = self._inject_windows_autostart(start_cmd)
+            start_sh = self._inject_linux_autostart(start_sh)
         config_json = json.dumps(agent_config, ensure_ascii=False, indent=2)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as bundle:
             if exe.is_file():
                 bundle.write(exe, "windows/FlowBench-Agent.exe")
                 bundle.writestr("windows/agent.json", config_json)
                 bundle.writestr("windows/start-agent.cmd", start_cmd)
-            for path, name in zip(source_files, LINUX_AGENT_FILES):
+            for path, rel_name in zip(source_files, LINUX_AGENT_FILES):
                 if path.is_file():
-                    bundle.write(path, f"linux/{name}")
+                    bundle.write(path, f"linux/{rel_name}")
             engine_bin = self._linux_engine_path(linux_root)
             if engine_bin:
                 self._add_executable_file(bundle, engine_bin, "linux/flowbench-engine")
@@ -1513,8 +1822,24 @@ exec python3 agent/server_agent.py --config agent/agent.json
             info.create_system = 3
             info.external_attr = 0o755 << 16
             bundle.writestr(info, start_sh, compress_type=zipfile.ZIP_DEFLATED)
-            bundle.writestr("README.txt", instructions + self._limits_note(limits))
-        return {"path": output, "agent_id": record["agent_id"], "name": name}
+            if auto_start:
+                win_inst, win_uninst, lin_inst, lin_uninst = self._autostart_scripts(
+                    record["agent_id"], name, linux_entry="start-agent.sh", windows_entry="start-agent.cmd"
+                )
+                if exe.is_file():
+                    bundle.writestr("windows/install-autostart.cmd", win_inst)
+                    bundle.writestr("windows/uninstall-autostart.cmd", win_uninst)
+                for rel_path, content in (("linux/install-autostart.sh", lin_inst),
+                                          ("linux/uninstall-autostart.sh", lin_uninst)):
+                    script_info = zipfile.ZipInfo(rel_path)
+                    script_info.create_system = 3
+                    script_info.external_attr = 0o755 << 16
+                    bundle.writestr(script_info, content, compress_type=zipfile.ZIP_DEFLATED)
+            extra_notes = self._limits_note(limits) + (
+                self._autostart_note(record["agent_id"], all_in_one=False) if auto_start else ""
+            )
+            bundle.writestr("README.txt", instructions + extra_notes)
+        return {"path": output, "agent_id": record["agent_id"], "name": name, "auto_start": bool(auto_start)}
 
     @classmethod
     def _hub_exe_path(cls):
@@ -1608,7 +1933,7 @@ exec python3 agent/server_agent.py --config agent/agent.json
     def _update_selection_summary(self):
         if self._multi_selection_active:
             count = len(self._selected_agents_ids())
-            self.selectAgentsBtn.setText(L(f"已选 {count} 个服务器…", f"{count} servers selected…"))
+            self.selectAgentsBtn.setText(L(f"已选 {count} 个服务器…", f"{count} server(s) selected…"))
         else:
             self.selectAgentsBtn.setText(L("多选服务器…", "Select servers…"))
 
@@ -1837,6 +2162,8 @@ exec python3 agent/server_agent.py --config agent/agent.json
               f"The server agent will use the Stress page configuration against {host}, up to {number_text(rate)} QPS.\n"
               "Confirm that the target is authorized and can handle this rate."),
             self.window())
+        confirm.yesButton.setText(L("确定", "OK"))
+        confirm.cancelButton.setText(L("取消", "Cancel"))
         return bool(confirm.exec())
 
     def ask_fit(self, title, text) -> bool:
@@ -1938,6 +2265,33 @@ exec python3 agent/server_agent.py --config agent/agent.json
             return results
         self._async("run", dispatch)
 
+    def pause_job(self):
+        self._send_simple_job_command("pause")
+
+    def resume_job(self):
+        self._send_simple_job_command("resume")
+
+    def _send_simple_job_command(self, cmd_type: str):
+        agent_ids = self._selected_agents_ids()
+        if not agent_ids:
+            self._show_error(L("请先选择服务器节点", "Select at least one server agent first"))
+            return
+        try:
+            client = self._client()
+        except Exception as exc:
+            self._show_error(str(exc))
+            return
+        def dispatch():
+            results = []
+            for agent_id in agent_ids:
+                try:
+                    client.send(agent_id, {"type": cmd_type})
+                    results.append({"agent_id": agent_id, "ok": True})
+                except Exception as exc:
+                    results.append({"agent_id": agent_id, "ok": False, "error": str(exc)})
+            return results
+        self._async(cmd_type, dispatch)
+
     def stop_job(self):
         agent_ids = self._selected_agents_ids()
         if not agent_ids:
@@ -1973,7 +2327,7 @@ exec python3 agent/server_agent.py --config agent/agent.json
             if action == "poll_status":
                 if str(error) != self._last_poll_error:
                     self._last_poll_error = str(error)
-                    self._log(f"[poll] {error}")
+                    self._log(L(f"[轮询] {error}", f"[poll] {error}"))
                 return
             self._show_error(str(error))
             return
@@ -1987,14 +2341,14 @@ exec python3 agent/server_agent.py --config agent/agent.json
                 event = agent.get("last_event") or {}
                 if event:
                     state = event.get("state", "unknown")
-                    self._log(f"{agent.get('agent_id')}: {state}")
+                    self._log(f"{agent.get('agent_id')}: {self._state_label(state)}")
             self._emit_selected_remote_event(force=True)
         elif action == "poll_status":
             self._emit_selected_remote_event()
             if self._last_poll_error:
                 self._log(L("服务器节点状态恢复刷新。", "Server-agent status polling recovered."))
             self._last_poll_error = ""
-        elif action in {"run", "stop"}:
+        elif action in {"run", "pause", "resume", "stop"}:
             self._show_batch_result(action, value or [])
         else:
             if action in {"generate", "generate_offline", "generate_relay"}:
@@ -2015,19 +2369,42 @@ exec python3 agent/server_agent.py --config agent/agent.json
                         self._log(L(
                             f"一体化包已生成。复制到服务器运行 start-all 后，本地控制地址：{value['hub_url']}",
                             f"All-in-one bundle generated. Run start-all on the server; local control URL: {value['hub_url']}"))
+                if value.get("auto_start"):
+                    self._log(L(
+                        "已开启开机自启：在服务器运行启动脚本即可自动注册开机自启（含卸载脚本）。",
+                        "Start-on-boot enabled: running the start script on the server registers auto-start automatically (uninstall script included)."))
                 InfoBar.success(L("节点已生成", "Node generated"),
                                 L("解压后把对应目录复制到服务器即可。", "Extract it and copy the matching folder to the server."),
-                                parent=self, position=InfoBarPosition.TOP)
+                                parent=self.window(), position=InfoBarPosition.TOP)
             else:
                 InfoBar.success(L("已发送", "Sent"), L("命令已发送到控制通道", "Command sent to the control channel"),
-                                parent=self, position=InfoBarPosition.TOP)
+                                parent=self.window(), position=InfoBarPosition.TOP)
+
+    @staticmethod
+    def _state_label(state: str) -> str:
+        return {
+            "idle": L("空闲", "idle"),
+            "ready": L("就绪", "ready"),
+            "starting": L("启动中", "starting"),
+            "running": L("运行中", "running"),
+            "paused": L("已暂停", "paused"),
+            "stopping": L("停止中", "stopping"),
+            "completed": L("完成", "completed"),
+            "error": L("错误", "error"),
+            "unknown": L("未知", "unknown"),
+        }.get(state, str(state))
 
     def _show_batch_result(self, action, results):
         """Log and display per-node outcomes for a batch operation."""
         results = list(results or [])
         succeeded = [item for item in results if item.get("ok")]
         failed = [item for item in results if not item.get("ok")]
-        verb = L("启动", "start") if action == "run" else L("停止", "stop")
+        verb = {
+            "run": L("启动", "start"),
+            "pause": L("暂停", "pause"),
+            "resume": L("恢复", "resume"),
+            "stop": L("停止", "stop"),
+        }.get(action, action)
         for item in failed:
             self._log(L(
                 f"节点 {item.get('agent_id', '-')} {verb}失败：{item.get('error', '未知错误')}",
@@ -2039,16 +2416,16 @@ exec python3 agent/server_agent.py --config agent/agent.json
             InfoBar.warning(L("批量操作部分完成", "Batch operation partially completed"),
                             L(f"成功 {len(succeeded)} 个，失败 {len(failed)} 个。",
                               f"{len(succeeded)} succeeded, {len(failed)} failed."),
-                            parent=self, position=InfoBarPosition.TOP)
+                            parent=self.window(), position=InfoBarPosition.TOP)
         elif failed:
             InfoBar.error(L("批量操作失败", "Batch operation failed"),
                           L(f"没有节点成功执行{verb}命令。", f"No agent accepted the {verb} command."),
-                          parent=self, position=InfoBarPosition.TOP)
+                          parent=self.window(), position=InfoBarPosition.TOP)
         else:
             InfoBar.success(L("批量操作已发送", "Batch operation sent"),
                             L(f"已向 {len(succeeded)} 个节点发送{verb}命令。",
                               f"Sent the {verb} command to {len(succeeded)} agent(s)."),
-                            parent=self, position=InfoBarPosition.TOP)
+                            parent=self.window(), position=InfoBarPosition.TOP)
 
     def _update_agent_status_widgets(self):
         total_req = total_ok = total_tx = 0
@@ -2064,12 +2441,7 @@ exec python3 agent/server_agent.py --config agent/agent.json
                 tx = stats.get("tx", stats.get("bytes_tx", 0))
                 total_tx += tx
                 state = stats.get("state", "running")
-                state_text = {
-                    "idle": L("空闲", "idle"), "ready": L("就绪", "ready"),
-                    "starting": L("启动中", "starting"), "running": L("运行中", "running"),
-                    "stopping": L("停止中", "stopping"), "completed": L("完成", "completed"),
-                    "error": L("错误", "error"),
-                }.get(state, state)
+                state_text = self._state_label(state)
                 if state == "error" and stats.get("error"):
                     reason = refusal_text(stats.get("error"))
                     parts.append(f"{name} [{state_text}]: {reason}")
@@ -2142,6 +2514,6 @@ exec python3 agent/server_agent.py --config agent/agent.json
         self.logLabel.setText(L("（暂无）", "(empty)"))
 
     def _show_error(self, text):
-        self._log(f"[error] {text}")
+        self._log(L(f"[错误] {text}", f"[error] {text}"))
         InfoBar.error(L("服务器节点操作失败", "Server-agent operation failed"), text,
-                      parent=self, position=InfoBarPosition.TOP)
+                      parent=self.window(), position=InfoBarPosition.TOP)

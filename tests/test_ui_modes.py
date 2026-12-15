@@ -118,6 +118,7 @@ class UiModeTests(unittest.TestCase):
             ("collab", "协同测试", "Collaborative Testing"),
             ("agentView", "服务器节点", "Server Agents"),
             ("monitor", "监控面板", "Monitor"),
+            ("mobileView", "手机互联", "Mobile Companion"),
             ("market", "插件", "Plugins"),
             ("settingsView", "设置", "Settings"),
         )
@@ -203,3 +204,142 @@ class UiModeTests(unittest.TestCase):
         for locale, expected in (("zh_CN", "zh-CN"), ("zh_TW", "zh-CN"), ("en_US", "en-US")):
             with self.subTest(locale=locale), patch("app.ui.i18n.QLocale.system", return_value=QLocale(locale)):
                 self.assertEqual(current_lang(), expected)
+
+    def test_display_language_precedes_region_unless_overridden(self):
+        settings._data["language"] = "auto"
+        with patch("app.ui.i18n.QLocale.system") as system:
+            locale = system.return_value
+            locale.name.return_value = "zh_CN"
+            locale.uiLanguages.return_value = ["en-US", "zh-CN"]
+            self.assertEqual(current_lang(), "en-US")
+            locale.uiLanguages.return_value = []
+            self.assertEqual(current_lang(), "zh-CN")
+            locale.name.return_value = "en_US"
+            locale.uiLanguages.return_value = ["zh-Hant-TW", "en-US"]
+            self.assertEqual(current_lang(), "zh-CN")
+            system.side_effect = AssertionError("explicit language must not query Qt")
+            for language in ("zh-CN", "en-US"):
+                settings._data["language"] = language
+                self.assertEqual(current_lang(), language)
+
+    def test_sidebar_icons_and_mcp_codex_text(self):
+        from PySide6.QtGui import QImage, QPainter
+        from qfluentwidgets import FluentIcon as FIF
+        from app.ui.icons import COLLAB_ICON, MONITOR_ICON, SERVER_ICON
+
+        for icon in (COLLAB_ICON, SERVER_ICON, MONITOR_ICON):
+            for theme, expect_light in ((Theme.LIGHT, False), (Theme.DARK, True)):
+                with self.subTest(icon=icon, theme=theme):
+                    self.assertFalse(icon.icon(theme).isNull())
+                    image = QImage(16, 16, QImage.Format_ARGB32)
+                    image.fill(Qt.transparent)
+                    painter = QPainter(image)
+                    icon.render(painter, image.rect(), theme=theme)
+                    painter.end()
+                    inks = [image.pixelColor(x, y) for y in range(16) for x in range(16)
+                            if image.pixelColor(x, y).alpha() > 120]
+                    self.assertTrue(inks)
+                    avg_luma = sum(c.lightness() for c in inks) / len(inks)
+                    if expect_light:
+                        self.assertGreater(avg_luma, 200)
+                    else:
+                        self.assertLess(avg_luma, 55)
+
+        for language in ("zh-CN", "en-US"):
+            with self.subTest(language=language), self.window_for(language, Theme.DARK) as window:
+                panel = window.navigationInterface.panel
+                self.assertIs(panel.widget(window.collab.objectName())._icon, COLLAB_ICON)
+                self.assertIs(panel.widget(window.agentView.objectName())._icon, SERVER_ICON)
+                self.assertIs(panel.widget(window.monitor.objectName())._icon, MONITOR_ICON)
+                self.assertIs(panel.widget(window.mobileView.objectName())._icon, FIF.CONNECT)
+                texts = ui_texts(window.settingsView)
+                self.assertTrue(any("Codex" in text and "Antigravity" in text for text in texts))
+                self.assertFalse(any("Cursor" in text and "Antigravity" in text for text in texts))
+
+    def test_tray_menu_monitor_icon_renders_in_light_and_dark_themes(self):
+        from PySide6.QtCore import QSize
+        from app.ui.icons import MONITOR_ICON
+
+        for theme, expect_light in ((Theme.LIGHT, False), (Theme.DARK, True)):
+            with self.subTest(theme=theme), self.window_for("zh-CN", theme) as window:
+                self.assertTrue(MONITOR_ICON.path(theme).endswith(".svg"))
+                menu = window._tray_menu
+                monitor_item = next(
+                    menu.view.item(i) for i in range(menu.view.count())
+                    if menu.view.item(i).text().strip() == "监控面板"
+                )
+                icon = monitor_item.icon()
+                self.assertFalse(icon.isNull())
+                img = icon.pixmap(QSize(16, 16)).toImage()
+                inks = [img.pixelColor(x, y) for y in range(16) for x in range(16)
+                        if img.pixelColor(x, y).alpha() > 120]
+                self.assertTrue(inks, "Tray menu monitor icon rendered transparent")
+                avg_luma = sum(c.lightness() for c in inks) / len(inks)
+                if expect_light:
+                    self.assertGreater(avg_luma, 200)
+                else:
+                    self.assertLess(avg_luma, 55)
+
+    def test_theme_and_color_switches_show_busy_overlay_and_finish_cleanly(self):
+        from PySide6.QtTest import QTest
+        from qfluentwidgets.common.style_sheet import styleSheetManager
+
+        with self.window_for("zh-CN", Theme.LIGHT) as window:
+            window.switchTo(window.settingsView)
+            self.settle()
+
+            # Dark mode toggle shows BusyOverlay immediately, then applies theme and hides.
+            window.settingsView.darkSwitch.setChecked(True)
+            self.assertIsNotNone(window._busy_overlay)
+            self.assertTrue(window._busy_overlay.isVisible())
+            self.assertIn("正在切换主题", window._busy_overlay._label.text())
+
+            for _ in range(120):
+                QTest.qWait(50)
+                self.app.processEvents()
+                if not window._busy_overlay.isVisible():
+                    break
+            self.assertFalse(window._busy_overlay.isVisible())
+            self.assertTrue(isDarkTheme())
+            self.assertFalse(any(w.property("dirty-qss") for w, _ in list(styleSheetManager.items())))
+
+            # Theme color switch shows BusyOverlay immediately, then applies color and hides.
+            window.settingsView.colorPicker._apply("#E3008C")
+            self.assertTrue(window._busy_overlay.isVisible())
+            self.assertIn("正在应用主题颜色", window._busy_overlay._label.text())
+
+            for _ in range(120):
+                QTest.qWait(50)
+                self.app.processEvents()
+                if not window._busy_overlay.isVisible():
+                    break
+            self.assertFalse(window._busy_overlay.isVisible())
+            self.assertEqual(qconfig.themeColor.value.name().upper(), "#E3008C")
+            self.assertFalse(any(w.property("dirty-qss") for w, _ in list(styleSheetManager.items())))
+
+    def test_settings_android_companion_card_above_author(self):
+        from PySide6.QtCore import QUrl
+        from app.ui.settings_view import ANDROID_APP_URL, AUTHOR_URL
+
+        for language, expected_title in (
+            ("zh-CN", "安卓伴侣应用下载"),
+            ("en-US", "Android Companion App Download"),
+        ):
+            with self.subTest(language=language), self.window_for(language, Theme.LIGHT) as window:
+                view = window.settingsView
+                root_layout = view.view.layout()
+                android_idx = root_layout.indexOf(view.androidAppCard)
+                author_idx = root_layout.indexOf(view.authorCard)
+                self.assertGreaterEqual(android_idx, 0)
+                self.assertEqual(author_idx, android_idx + 1)
+
+                texts = ui_texts(view.androidAppCard)
+                self.assertIn(expected_title, texts)
+                self.assertTrue(any(ANDROID_APP_URL in text for text in texts))
+
+                with patch("app.ui.settings_view.QDesktopServices.openUrl") as open_url:
+                    view.androidAppCard.clicked.emit()
+                    open_url.assert_called_once_with(QUrl(ANDROID_APP_URL))
+                    open_url.reset_mock()
+                    view.authorCard.clicked.emit()
+                    open_url.assert_called_once_with(QUrl(AUTHOR_URL))

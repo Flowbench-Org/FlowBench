@@ -18,7 +18,7 @@ from qfluentwidgets import (CaptionLabel, ComboBox, InfoBar, PushButton,
 
 from app.services.monitor import monitor
 from app.services.remote_monitor import remote_monitor
-from app.ui.charts import ACCENT, GREEN, PURPLE, HoverChart
+from app.ui.charts import ACCENT, GREEN, PURPLE, HoverChart, adaptive_color_hex
 from app.ui.i18n import L
 
 WINDOW_POINTS = 60  # 最近 60 个采样点（约 1 分钟，每秒一次）
@@ -32,12 +32,19 @@ CSV_FIELDS = (
 
 
 def _usage_color(pct: float) -> str:
+    if isDarkTheme():
+        if pct < 60:
+            return "#6CCB5F"
+        elif pct < 85:
+            return "#FCE100"
+        else:
+            return "#FF99A4"
     if pct < 60:
-        return "#107C10"
+        return "#0F7B0F"
     elif pct < 85:
-        return "#F2B010"
+        return "#9D5D00"
     else:
-        return "#D13438"
+        return "#C42B1C"
 
 
 def _bar_bg_color() -> str:
@@ -49,9 +56,9 @@ def _bar_bg_color() -> str:
 
 def _subtle_text_color() -> str:
     if isDarkTheme():
-        return "#999"
+        return "#A8A8A8"
     else:
-        return "#8A8A8A"
+        return "#5E5E5E"
 
 
 class StatTile(SimpleCardWidget):
@@ -59,6 +66,7 @@ class StatTile(SimpleCardWidget):
 
     def __init__(self, title, color=ACCENT, parent=None):
         super().__init__(parent)
+        self._base_color = color
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
         lay.setSpacing(6)
@@ -66,11 +74,17 @@ class StatTile(SimpleCardWidget):
         self.titleLabel = CaptionLabel(title, self)
         lay.addWidget(self.titleLabel)
         # 大数值
-        self.value = QLabel("--")
-        self.value.setStyleSheet(f"font-size:32px; font-weight:700; color:{color}; background:transparent;")
+        self.value = QLabel("--", self)
         lay.addWidget(self.value)
         lay.addStretch(1)
         self.setMinimumHeight(120)
+        self._refresh_theme_colors()
+        qconfig.themeChanged.connect(self._refresh_theme_colors)
+
+    def _refresh_theme_colors(self, *_):
+        c = adaptive_color_hex(self._base_color)
+        self.value.setStyleSheet(
+            f"font-size:32px; font-weight:700; color:{c}; background:transparent;")
 
     def set(self, text):
         self.value.setText(text)
@@ -82,7 +96,7 @@ class PercentTile(SimpleCardWidget):
     def __init__(self, title, color=ACCENT, parent=None):
         super().__init__(parent)
         self._base_color = color
-        self._cur_color = color
+        self._last_pct = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
         lay.setSpacing(8)
@@ -91,8 +105,6 @@ class PercentTile(SimpleCardWidget):
         lay.addWidget(self.titleLabel)
 
         self.valueLabel = QLabel("-- %", self)
-        self.valueLabel.setStyleSheet(
-            f"font-size:36px; font-weight:700; color:{color}; background:transparent;")
         lay.addWidget(self.valueLabel)
 
         self.bar = QProgressBar(self)
@@ -100,23 +112,29 @@ class PercentTile(SimpleCardWidget):
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(6)
-        self._apply_bar_style(color)
         lay.addWidget(self.bar)
 
         self.detailLabel = QLabel("", self)
-        self.detailLabel.setStyleSheet(
-            f"font-size:12px; color:{_subtle_text_color()}; background:transparent;")
         lay.addWidget(self.detailLabel)
 
         lay.addStretch(1)
         self.setMinimumHeight(150)
-        # 主题切换时刷新次要文字颜色与进度条轨道（初始化时写死会残留旧主题的颜色）
+        self._refresh_theme_colors()
+        # 主题切换时刷新数值、进度条与次要文字颜色
         qconfig.themeChanged.connect(self._refresh_theme_colors)
 
+    def _current_color(self) -> str:
+        if self._last_pct is None:
+            return adaptive_color_hex(self._base_color)
+        return _usage_color(self._last_pct)
+
     def _refresh_theme_colors(self, *_):
+        c = self._current_color()
+        self.valueLabel.setStyleSheet(
+            f"font-size:36px; font-weight:700; color:{c}; background:transparent;")
         self.detailLabel.setStyleSheet(
             f"font-size:12px; color:{_subtle_text_color()}; background:transparent;")
-        self._apply_bar_style(self._cur_color)
+        self._apply_bar_style(c)
 
     def _apply_bar_style(self, color: str):
         bg = _bar_bg_color()
@@ -134,19 +152,20 @@ class PercentTile(SimpleCardWidget):
 
     def reset(self):
         """没有数据时显示占位符。"""
-        self._cur_color = self._base_color
+        self._last_pct = None
+        c = self._current_color()
         self.valueLabel.setText("-- %")
         self.valueLabel.setStyleSheet(
-            f"font-size:36px; font-weight:700; color:{self._base_color}; background:transparent;")
+            f"font-size:36px; font-weight:700; color:{c}; background:transparent;")
         self.bar.setValue(0)
-        self._apply_bar_style(self._base_color)
+        self._apply_bar_style(c)
         self.detailLabel.setText("")
         self.detailLabel.setVisible(False)
 
     def set_percent(self, pct: float, detail: str = ""):
         pct = max(0.0, min(100.0, pct))
+        self._last_pct = pct
         c = _usage_color(pct)
-        self._cur_color = c
         self.valueLabel.setText(f"{pct:.1f} %")
         self.valueLabel.setStyleSheet(
             f"font-size:36px; font-weight:700; color:{c}; background:transparent;")
@@ -280,6 +299,8 @@ class MonitorView(ScrollArea):
             return
         self._tiles_single_column = single
         grid = self._metrics_grid
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 0 if single else 1)
         for tile in self._metric_tiles:
             grid.removeWidget(tile)
         for index, tile in enumerate(self._metric_tiles):

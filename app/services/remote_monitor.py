@@ -9,6 +9,7 @@ the Monitor page's local samples.
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from datetime import datetime
 
@@ -66,13 +67,18 @@ class RemoteMonitor(QObject):
         self._order = []
         self.watching = ""      # the server the Monitor page shows, "" for this PC
         self.page_visible = False
+        self._companion_until = 0.0
         self.connection = "unknown"     # unknown / unconfigured / ok / error
         self.connection_error = ""
 
     # ---- polling hints for the Server Agents page ----
 
+    def touch_companion(self, ttl: float = 20.0):
+        """Keep background server polling active while a paired phone is viewing status."""
+        self._companion_until = max(self._companion_until, time.monotonic() + max(1.0, float(ttl)))
+
     def wants_updates(self) -> bool:
-        return bool(self.watching) or self.page_visible
+        return bool(self.watching) or self.page_visible or (time.monotonic() < self._companion_until)
 
     def request_refresh(self):
         self.refresh_requested.emit()

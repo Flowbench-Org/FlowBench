@@ -4,7 +4,7 @@
 中继模式：通过公共 MQTT 消息服务器中转，支持外网节点加入，无需部署任何服务器，无需公网 IP。
 """
 import json
-import random
+import secrets
 import socket
 import string
 import threading
@@ -28,7 +28,7 @@ MQTT_TOPIC_PREFIX = "flowbench/v1/"
 def _gen_code(length=8):
     """生成邀请码（去掉易混淆字符）。"""
     alphabet = string.ascii_uppercase.replace("O", "").replace("I", "") + string.digits.replace("0", "").replace("1", "")
-    return "".join(random.choices(alphabet, k=length))
+    return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
 def _topic_host(code):

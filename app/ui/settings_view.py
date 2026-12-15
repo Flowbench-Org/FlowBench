@@ -1,12 +1,13 @@
-"""设置页：主题/语言/默认参数/日志管理/检查更新/作者。"""
-from PySide6.QtCore import Qt, QUrl, Signal, QTimer
+"""设置页：主题/语言/默认参数/日志管理/检查更新/安卓伴侣应用/作者。"""
+from PySide6.QtCore import Qt, QUrl, QTimer
 from PySide6.QtGui import QColor, QDesktopServices, QCursor, QFont
+import shiboken6
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout,
                                QVBoxLayout, QWidget, QPushButton)
 from qfluentwidgets import (BodyLabel, CaptionLabel, ColorDialog, ComboBox, InfoBar,
-                            MessageBox, PushButton, ScrollArea, SimpleCardWidget,
-                            SpinBox, StrongBodyLabel, SubtitleLabel, SwitchButton,
-                            setTheme, setThemeColor, Theme, IconWidget,
+                            MessageBox, PasswordLineEdit, PushButton, ScrollArea,
+                            SimpleCardWidget, SpinBox, StrongBodyLabel, SubtitleLabel,
+                            SwitchButton, setTheme, setThemeColor, Theme, IconWidget,
                             FluentIcon, isDarkTheme, qconfig)
 
 from app.services.logger import log
@@ -15,6 +16,8 @@ from app.services.updater import APP_VERSION
 from app.ui.disclaimer import DisclaimerDialog
 from app.ui.i18n import L
 
+ANDROID_APP_NAME = "FlowBench Android"
+ANDROID_APP_URL = "https://github.com/Flowbench-Org/flowbench-android"
 AUTHOR_NAME = "Carlown"
 AUTHOR_URL = "https://github.com/Carlown"
 
@@ -25,6 +28,109 @@ ENGINE_MODES = ("auto", "rust", "python")
 
 def _engine_index(mode):
     return ENGINE_MODES.index(mode) if mode in ENGINE_MODES else 0
+
+
+_STYLE_FLUSH_BATCH = 20
+
+
+def _call_with_lazy(fn, *args):
+    """支持 qfluentwidgets 的 lazy=True 参数，并兼容不接受该参数的测试替身。"""
+    try:
+        return fn(*args, lazy=True)
+    except TypeError:
+        return fn(*args)
+
+
+def _run_appearance_with_busy(widget, title: str, sub_text: str, steps):
+    """在主窗口可见时先展示 BusyOverlay 转圈，再分步应用主题/配色并分批刷新隐藏页样式表。
+
+    参数 steps 可以是单个可调用对象或按顺序执行的可调用对象序列。
+    主窗口不可见或独立控件场景下（例如单元测试）保持同步执行。
+    """
+    step_list = [steps] if callable(steps) else list(steps)
+    win = widget.window() if widget is not None else None
+    has_busy = (
+        win is not None
+        and win is not widget
+        and win.isVisible()
+        and hasattr(win, "show_busy")
+        and hasattr(win, "hide_busy")
+    )
+    if not has_busy:
+        for step in step_list:
+            step(False)
+        return
+
+    from qfluentwidgets.common.style_sheet import setStyleSheet, styleSheetManager
+
+    serial = getattr(win, "_appearance_busy_serial", 0) + 1
+    win._appearance_busy_serial = serial
+    win.show_busy(title, sub_text)
+
+    def _still_active() -> bool:
+        try:
+            if getattr(win, "_appearance_busy_serial", 0) != serial:
+                return False
+            if not win.isVisible():
+                # 窗口在外观切换过程中被隐藏/最小化到托盘时，不能留下常驻的 BusyOverlay
+                win.hide_busy()
+                return False
+            return True
+        except RuntimeError:
+            return False
+
+    def _finish():
+        try:
+            if getattr(win, "_appearance_busy_serial", 0) == serial:
+                win.hide_busy()
+        except RuntimeError:
+            pass
+
+    def _flush_dirty(queue):
+        if not _still_active():
+            return
+        if not queue:
+            QTimer.singleShot(30, _finish)
+            return
+        batch = queue[:_STYLE_FLUSH_BATCH]
+        rest = queue[_STYLE_FLUSH_BATCH:]
+        removes = []
+        for target, source in batch:
+            try:
+                if target.property("dirty-qss"):
+                    target.setProperty("dirty-qss", False)
+                    setStyleSheet(target, source, qconfig.theme)
+            except RuntimeError:
+                removes.append(target)
+        for target in removes:
+            styleSheetManager.deregister(target)
+        QTimer.singleShot(16, lambda: _flush_dirty(rest))
+
+    def _run_step(index: int):
+        if not _still_active():
+            return
+        try:
+            step_list[index](True)
+        except Exception:
+            _finish()
+            raise
+        if index + 1 < len(step_list):
+            QTimer.singleShot(16, lambda: _run_step(index + 1))
+            return
+        dirty = []
+        for target, source in list(styleSheetManager.items()):
+            try:
+                if target.property("dirty-qss"):
+                    dirty.append((target, source))
+            except RuntimeError:
+                styleSheetManager.deregister(target)
+        if dirty:
+            QTimer.singleShot(16, lambda: _flush_dirty(dirty))
+        else:
+            QTimer.singleShot(30, _finish)
+
+    # 给 BusyOverlay 留出一个绘制周期，让转圈动画先上屏再开始重建全局样式表。
+    QTimer.singleShot(40, lambda: _run_step(0))
 
 
 class SettingRow(QWidget):
@@ -45,8 +151,6 @@ class SettingRow(QWidget):
 class ClickableCard(SimpleCardWidget):
     """可点击的卡片，整个区域可点击，带悬停效果和右侧图标。"""
 
-    clicked = Signal()
-
     def __init__(self, parent=None):
         self._hover = False  # 必须在 super().__init__ 之前初始化，因为父类会调用 _normalBackgroundColor()
         super().__init__(parent)
@@ -62,17 +166,12 @@ class ClickableCard(SimpleCardWidget):
         self.update()
         super().leaveEvent(event)
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.clicked.emit()
-        super().mousePressEvent(event)
-
     def _normalBackgroundColor(self):
         from qfluentwidgets import isDarkTheme
         if isDarkTheme():
             return QColor(255, 255, 255, 13) if not self._hover else QColor(255, 255, 255, 20)
         else:
-            return QColor(255, 255, 255) if not self._hover else QColor(245, 245, 250)
+            return QColor(255, 255, 255, 170) if not self._hover else QColor(245, 245, 250, 220)
 
 
 class ThemeColorPicker(QWidget):
@@ -105,6 +204,11 @@ class ThemeColorPicker(QWidget):
         qconfig.themeChanged.connect(self._refresh)
 
     def _apply(self, color_str):
+        cur_saved = str(settings.theme_color).upper()
+        cur_applied = qconfig.themeColor.value.name().upper()
+        if color_str.upper() == cur_saved and color_str.upper() == cur_applied:
+            self._refresh()
+            return
         if not settings.set("theme_color", color_str):
             InfoBar.error(
                 L("保存失败", "Save Failed"),
@@ -112,8 +216,20 @@ class ThemeColorPicker(QWidget):
                   f"Could not save the theme color: {settings.last_error}"),
                 parent=self.window(), duration=5000)
             return
-        setThemeColor(QColor(color_str))
-        self._refresh()
+
+        def _work(use_lazy: bool):
+            if use_lazy:
+                _call_with_lazy(setThemeColor, QColor(color_str))
+            else:
+                setThemeColor(QColor(color_str))
+            self._refresh()
+
+        _run_appearance_with_busy(
+            self,
+            L("正在应用主题颜色...", "Applying theme color..."),
+            L("正在更新界面配色", "Updating interface accent color"),
+            _work,
+        )
 
     def _refresh(self, *_):
         """刷新色块选中态：当前色加高亮描边。"""
@@ -302,6 +418,62 @@ class SettingsView(ScrollArea):
         root.addWidget(engineCard)
         self._refresh_engine_status()
 
+        # MCP 服务器（AI Agent 接入）
+        mcpCard = SimpleCardWidget(self.view)
+        ml = QVBoxLayout(mcpCard)
+        ml.setContentsMargins(20, 16, 20, 16)
+        ml.setSpacing(6)
+        ml.addWidget(StrongBodyLabel(L("MCP 服务器（AI Agent）", "MCP Server (AI Agent)"), mcpCard))
+        self.mcpSwitch = SwitchButton()
+        self.mcpSwitch.setChecked(bool(settings.mcp_enabled))
+        self.mcpSwitch.checkedChanged.connect(self._mcp_toggled)
+        ml.addWidget(SettingRow(
+            L("启用内置 HTTP MCP 服务器", "Enable built-in HTTP MCP server"),
+            L("允许 AI Agent（Claude、Codex、Antigravity 等）通过本地 Streamable HTTP 接口调用 FlowBench 的全部功能。",
+              "Allow AI agents (Claude, Codex, Antigravity, etc.) to call all FlowBench features over local Streamable HTTP."),
+            self.mcpSwitch, mcpCard))
+        self.mcpPortSpin = SpinBox()
+        self.mcpPortSpin.setRange(1024, 65535)
+        self.mcpPortSpin.setValue(int(settings.mcp_port or 8765))
+        self.mcpPortSpin.valueChanged.connect(self._mcp_port_changed)
+        ml.addWidget(SettingRow(
+            L("监听端口", "Listen port"),
+            L("仅监听本机回环 127.0.0.1；修改后若服务运行中将自动重启。",
+              "Listens on loopback 127.0.0.1 only; restarts automatically if currently running."),
+            self.mcpPortSpin, mcpCard))
+        token_wrap = QWidget(mcpCard)
+        token_row = QHBoxLayout(token_wrap)
+        token_row.setContentsMargins(0, 0, 0, 0)
+        token_row.setSpacing(6)
+        self.mcpTokenEdit = PasswordLineEdit(token_wrap)
+        self.mcpTokenEdit.setMinimumWidth(220)
+        self.mcpTokenEdit.setPlaceholderText(L("可选 Bearer 访问令牌", "Optional Bearer token"))
+        self.mcpTokenEdit.setText(str(settings.mcp_token or ""))
+        self.mcpTokenEdit.editingFinished.connect(self._mcp_token_changed)
+        self.mcpGenTokenBtn = PushButton(L("随机生成", "Generate"), token_wrap)
+        self.mcpGenTokenBtn.clicked.connect(self._mcp_generate_token)
+        token_row.addWidget(self.mcpTokenEdit)
+        token_row.addWidget(self.mcpGenTokenBtn)
+        ml.addWidget(SettingRow(
+            L("访问令牌（可选）", "Access token (optional)"),
+            L("配置后，HTTP MCP 客户端需在请求头携带 Authorization: Bearer <令牌>。",
+              "When set, HTTP MCP clients must send Authorization: Bearer <token>."),
+            token_wrap, mcpCard))
+        self.mcpStatusLabel = CaptionLabel("", mcpCard)
+        self.mcpStatusLabel.setWordWrap(True)
+        ml.addWidget(self.mcpStatusLabel)
+        mcpBtns = QHBoxLayout()
+        self.copyMcpStdioBtn = PushButton(L("复制 stdio 配置", "Copy stdio config"), mcpCard)
+        self.copyMcpStdioBtn.clicked.connect(lambda: self._copy_mcp_config("stdio"))
+        self.copyMcpHttpBtn = PushButton(L("复制 HTTP 配置", "Copy HTTP config"), mcpCard)
+        self.copyMcpHttpBtn.clicked.connect(lambda: self._copy_mcp_config("http"))
+        mcpBtns.addWidget(self.copyMcpStdioBtn)
+        mcpBtns.addWidget(self.copyMcpHttpBtn)
+        mcpBtns.addStretch(1)
+        ml.addLayout(mcpBtns)
+        root.addWidget(mcpCard)
+        self._refresh_mcp_status()
+
         # 设置备份与恢复（仅处理安全偏好，不导出授权目标、Token 或插件私有数据）
         dataCard = SimpleCardWidget(self.view)
         dataLay = QVBoxLayout(dataCard)
@@ -371,30 +543,61 @@ class SettingsView(ScrollArea):
         bl.addLayout(brow)
         root.addWidget(about)
 
+        # 安卓伴侣应用下载（可点击卡片，整个区域跳转）
+        self.androidAppCard = ClickableCard(self.view)
+        self.androidAppCard.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(ANDROID_APP_URL)))
+        anl = QHBoxLayout(self.androidAppCard)
+        anl.setContentsMargins(20, 16, 20, 16)
+        anl.setSpacing(12)
+        # 左侧：安卓伴侣应用信息
+        android_col = QVBoxLayout()
+        android_col.setSpacing(2)
+        android_col.addWidget(StrongBodyLabel(
+            L("安卓伴侣应用下载", "Android Companion App Download"),
+            self.androidAppCard))
+        android_name = BodyLabel(ANDROID_APP_NAME, self.androidAppCard)
+        android_name_font = QFont()
+        android_name_font.setPointSize(12)
+        android_name.setFont(android_name_font)
+        android_col.addWidget(android_name)
+        android_gh_label = CaptionLabel(
+            L(f"GitHub 仓库：{ANDROID_APP_URL}",
+              f"GitHub Repository: {ANDROID_APP_URL}"),
+            self.androidAppCard)
+        android_gh_label.setWordWrap(True)
+        android_col.addWidget(android_gh_label)
+        anl.addLayout(android_col, 1)
+        # 右侧：链接图标（自动适配主题色）
+        self.androidLinkIcon = IconWidget(FluentIcon.LINK, self.androidAppCard)
+        self.androidLinkIcon.setFixedSize(24, 24)
+        anl.addWidget(self.androidLinkIcon, 0, Qt.AlignVCenter)
+        root.addWidget(self.androidAppCard)
+
         # 作者（可点击卡片，整个区域跳转）
-        author = ClickableCard(self.view)
-        author.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AUTHOR_URL)))
-        aul = QHBoxLayout(author)
+        self.authorCard = ClickableCard(self.view)
+        self.authorCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AUTHOR_URL)))
+        aul = QHBoxLayout(self.authorCard)
         aul.setContentsMargins(20, 16, 20, 16)
         aul.setSpacing(12)
         # 左侧：作者信息
         info_col = QVBoxLayout()
         info_col.setSpacing(2)
-        info_col.addWidget(StrongBodyLabel(L("作者", "Author"), author))
-        author_name = BodyLabel(AUTHOR_NAME, author)
+        info_col.addWidget(StrongBodyLabel(L("作者", "Author"), self.authorCard))
+        author_name = BodyLabel(AUTHOR_NAME, self.authorCard)
         author_name_font = QFont()
         author_name_font.setPointSize(12)
         author_name.setFont(author_name_font)
         info_col.addWidget(author_name)
-        gh_label = CaptionLabel(L(f"GitHub 主页：{AUTHOR_URL}", f"GitHub: {AUTHOR_URL}"), author)
+        gh_label = CaptionLabel(L(f"GitHub 主页：{AUTHOR_URL}", f"GitHub: {AUTHOR_URL}"), self.authorCard)
         gh_label.setWordWrap(True)
         info_col.addWidget(gh_label)
         aul.addLayout(info_col, 1)
         # 右侧：链接图标（自动适配主题色）
-        self.linkIcon = IconWidget(FluentIcon.LINK, author)
+        self.linkIcon = IconWidget(FluentIcon.LINK, self.authorCard)
         self.linkIcon.setFixedSize(24, 24)
         aul.addWidget(self.linkIcon, 0, Qt.AlignVCenter)
-        root.addWidget(author)
+        root.addWidget(self.authorCard)
 
         root.addStretch(1)
 
@@ -408,14 +611,19 @@ class SettingsView(ScrollArea):
         serial = self._update_check_serial
 
         def _done():
+            if not shiboken6.isValid(self) or not shiboken6.isValid(self.updateBtn):
+                return
             if serial != self._update_check_serial:
                 return
-            self.updateBtn.setEnabled(True)
-            self.updateBtn.setText(L("检查更新", "Check for Updates"))
+            try:
+                self.updateBtn.setEnabled(True)
+                self.updateBtn.setText(L("检查更新", "Check for Updates"))
+            except RuntimeError:
+                pass
 
         # 使用回调在检查完成后恢复按钮状态，同时设置10秒安全超时
         run_check(parent=self.window(), manual=True, on_finished=_done)
-        QTimer.singleShot(10000, _done)
+        QTimer.singleShot(10000, self, _done)
 
     def _show_preference_save_error(self, setting_name):
         InfoBar.error(
@@ -473,6 +681,136 @@ class SettingsView(ScrollArea):
     def showEvent(self, event):
         super().showEvent(event)
         self._refresh_engine_status()   # the engine may have been built meanwhile
+        self._refresh_mcp_status()
+
+    def _get_mcp_manager(self, *, create: bool = False):
+        win = self.window()
+        if win is self or win is None:
+            return None
+        if create:
+            ensure = getattr(win, "ensure_mcp_manager", None)
+            return ensure() if callable(ensure) else None
+        return getattr(win, "_mcp_manager", None)
+
+    def _refresh_mcp_status(self):
+        mgr = self._get_mcp_manager(create=False)
+        if mgr is not None and mgr.running:
+            text = L("运行中：", "Running: ") + mgr.url
+        elif mgr is not None and mgr.last_error:
+            text = L("启动失败：", "Failed to start: ") + mgr.last_error
+        elif settings.mcp_enabled:
+            host = str(settings.mcp_host or "127.0.0.1")
+            bracket = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            port = int(settings.mcp_port or 8765)
+            text = L("已启用（待启动）：", "Enabled (pending start): ") + f"http://{bracket}:{port}/mcp"
+        else:
+            text = L("未运行。也可以直接通过命令行运行 python mcp_server.py 以 stdio 模式接入 AI Agent。",
+                     "Stopped. You can also connect AI agents over stdio using: python mcp_server.py")
+        self.mcpStatusLabel.setText(text)
+
+    def _mcp_toggled(self, checked):
+        enabled = bool(checked)
+        if not settings.set("mcp_enabled", enabled):
+            was_blocked = self.mcpSwitch.blockSignals(True)
+            self.mcpSwitch.setChecked(bool(settings.mcp_enabled))
+            self.mcpSwitch.blockSignals(was_blocked)
+            self._show_preference_save_error("mcp_enabled")
+            return
+        mgr = self._get_mcp_manager(create=enabled)
+        if mgr is not None:
+            if enabled:
+                try:
+                    url = mgr.start()
+                    InfoBar.success(L("MCP 服务器已启动", "MCP Server Started"), url,
+                                    parent=self.window(), duration=4000)
+                except Exception as exc:
+                    settings.set("mcp_enabled", False)
+                    was_blocked = self.mcpSwitch.blockSignals(True)
+                    self.mcpSwitch.setChecked(False)
+                    self.mcpSwitch.blockSignals(was_blocked)
+                    InfoBar.error(L("MCP 启动失败", "MCP Start Failed"), str(exc),
+                                  parent=self.window(), duration=6000)
+            else:
+                mgr.stop()
+                InfoBar.info(L("MCP 服务器已停止", "MCP Server Stopped"),
+                             L("内置 HTTP MCP 服务已关闭。", "Built-in HTTP MCP server stopped."),
+                             parent=self.window(), duration=3000)
+        self._refresh_mcp_status()
+
+    def _mcp_port_changed(self, value):
+        port = int(value)
+        if not settings.set("mcp_port", port):
+            was_blocked = self.mcpPortSpin.blockSignals(True)
+            self.mcpPortSpin.setValue(int(settings.mcp_port or 8765))
+            self.mcpPortSpin.blockSignals(was_blocked)
+            self._show_preference_save_error("mcp_port")
+            return
+        if bool(settings.mcp_enabled):
+            mgr = self._get_mcp_manager(create=True)
+            if mgr is not None:
+                try:
+                    if mgr.running:
+                        mgr.restart()
+                    else:
+                        mgr.start()
+                except Exception as exc:
+                    InfoBar.error(L("MCP 重启失败", "MCP Restart Failed"), str(exc),
+                                  parent=self.window(), duration=6000)
+        self._refresh_mcp_status()
+
+    def _mcp_token_changed(self) -> bool:
+        token = self.mcpTokenEdit.text().strip()
+        if token == str(settings.mcp_token or ""):
+            return True
+        if not settings.set("mcp_token", token):
+            was_blocked = self.mcpTokenEdit.blockSignals(True)
+            self.mcpTokenEdit.setText(str(settings.mcp_token or ""))
+            self.mcpTokenEdit.blockSignals(was_blocked)
+            self._show_preference_save_error("mcp_token")
+            return False
+        ok = True
+        if bool(settings.mcp_enabled):
+            mgr = self._get_mcp_manager(create=True)
+            if mgr is not None:
+                try:
+                    if mgr.running:
+                        mgr.restart()
+                    else:
+                        mgr.start()
+                except Exception as exc:
+                    ok = False
+                    InfoBar.error(L("MCP 重启失败", "MCP Restart Failed"), str(exc),
+                                  parent=self.window(), duration=6000)
+        self._refresh_mcp_status()
+        return ok
+
+    def _mcp_generate_token(self):
+        import secrets
+        token = secrets.token_urlsafe(24)
+        self.mcpTokenEdit.setText(token)
+        if self._mcp_token_changed():
+            InfoBar.success(L("已生成访问令牌", "Token Generated"),
+                            L("已保存新的 MCP Bearer 访问令牌。", "Saved new MCP Bearer access token."),
+                            parent=self.window(), duration=3000)
+
+    def _copy_mcp_config(self, kind: str):
+        import json
+        from app.mcp.gui_bridge import build_client_config_snippets
+        snippets = build_client_config_snippets(
+            host=str(settings.mcp_host or "127.0.0.1"),
+            port=int(settings.mcp_port or 8765),
+            token=str(settings.mcp_token or ""),
+        )
+        mgr = self._get_mcp_manager(create=False)
+        if kind == "http" and mgr is not None and mgr.running and mgr.url:
+            snippets["http"]["mcpServers"]["flowbench"]["url"] = mgr.url
+        text = json.dumps(snippets[kind], ensure_ascii=False, indent=2)
+        QApplication.clipboard().setText(text)
+        InfoBar.success(
+            L("已复制 MCP 配置", "MCP Config Copied"),
+            L(f"已将 {kind} 客户端配置 JSON 复制到剪贴板。",
+              f"Copied {kind} client configuration JSON to the clipboard."),
+            parent=self.window(), duration=3000)
 
     def _theme_changed(self, checked):
         theme = "dark" if checked else "light"
@@ -486,11 +824,32 @@ class SettingsView(ScrollArea):
                   f"Could not save the theme setting: {settings.last_error}"),
                 parent=self.window(), duration=5000)
             return
-        setTheme(Theme.DARK if checked else Theme.LIGHT)
-        # setTheme() rebuilds the global Fluent stylesheet and some versions
-        # reset the accent color while doing so. Reapply the persisted accent
-        # after every light/dark switch so appearance settings stay intact.
-        setThemeColor(QColor(str(settings.theme_color)))
+
+        target_theme = Theme.DARK if checked else Theme.LIGHT
+
+        def _apply_theme(use_lazy: bool):
+            if use_lazy:
+                _call_with_lazy(setTheme, target_theme)
+            else:
+                setTheme(target_theme)
+
+        def _apply_accent(use_lazy: bool):
+            # setTheme() rebuilds the global Fluent stylesheet and some versions
+            # reset the accent color while doing so. Reapply the persisted accent
+            # after every light/dark switch so appearance settings stay intact.
+            accent = QColor(str(settings.theme_color))
+            if use_lazy:
+                _call_with_lazy(setThemeColor, accent)
+            else:
+                setThemeColor(accent)
+
+        _run_appearance_with_busy(
+            self,
+            L("正在切换主题...", "Switching theme..."),
+            L("正在应用深色模式", "Applying dark mode")
+            if checked else L("正在应用浅色模式", "Applying light mode"),
+            (_apply_theme, _apply_accent),
+        )
 
     def _animation_changed(self, checked):
         """保存动画偏好并立即应用到主窗口。"""
@@ -542,6 +901,9 @@ class SettingsView(ScrollArea):
             (self.durationSpin, "setValue", int(settings.default_duration)),
             (self.packetSizeSpin, "setValue", int(settings.default_packet_size)),
             (self.engineCombo, "setCurrentIndex", _engine_index(settings.engine)),
+            (self.mcpSwitch, "setChecked", bool(settings.mcp_enabled)),
+            (self.mcpPortSpin, "setValue", int(settings.mcp_port or 8765)),
+            (self.mcpTokenEdit, "setText", str(settings.mcp_token or "")),
         )
         for control, setter, value in controls:
             was_blocked = control.blockSignals(True)
@@ -549,6 +911,7 @@ class SettingsView(ScrollArea):
             control.blockSignals(was_blocked)
         self.colorPicker._refresh()
         self._refresh_engine_status()
+        self._refresh_mcp_status()
 
     def _apply_preference_theme(self):
         """恢复/重置后立即应用外观偏好。"""
@@ -610,6 +973,8 @@ class SettingsView(ScrollArea):
               "A settings.json.bak file will be created first; authorized targets, access tokens, "
               "private plugin data and test history will not change. Continue?"),
             self.window())
+        box.yesButton.setText(L("确定", "OK"))
+        box.cancelButton.setText(L("取消", "Cancel"))
         if not box.exec():
             return
 
@@ -648,6 +1013,8 @@ class SettingsView(ScrollArea):
               "This resets appearance, language, test defaults, tray and update preferences. "
               "Consent, authorized targets, access tokens, plugins and private plugin data will not be cleared. Continue?"),
             self.window())
+        box.yesButton.setText(L("确定", "OK"))
+        box.cancelButton.setText(L("取消", "Cancel"))
         if not box.exec():
             return
 

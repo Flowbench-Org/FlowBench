@@ -19,6 +19,7 @@ from app.services.auth import (add_authorized, build_http_url, is_authorized,
 from app.services.logger import log
 from app.services.settings import settings
 from app.services.stress import engine
+from app.ui.charts import adaptive_color_hex
 from app.ui.disclaimer import AuthDialog
 from app.ui.i18n import L
 
@@ -79,21 +80,31 @@ def _target_label(protocol: str, target: str) -> str:
 
 
 def _subtle_text_color() -> str:
-    """次要文字颜色，根据主题返回。"""
+    """次要文字颜色，根据主题返回（满足 WCAG AA 对比度）。"""
     if isDarkTheme():
-        return "#AAAAAA"
+        return "#A8A8A8"
     else:
-        return "#666666"
+        return "#5E5E5E"
 
 
 class MiniStat(QLabel):
     def __init__(self, color, parent=None):
         super().__init__("--", parent)
+        self._base_color = color
         self.set_color(color)
+        qconfig.themeChanged.connect(self._apply_theme_color)
+
+    def _apply_theme_color(self, *_):
+        if callable(self._base_color):
+            resolved = self._base_color()
+        else:
+            resolved = adaptive_color_hex(self._base_color)
+        self.setStyleSheet(
+            f"font-size:22px; font-weight:600; color:{resolved}; background:transparent;")
 
     def set_color(self, color):
-        self.setStyleSheet(
-            f"font-size:22px; font-weight:600; color:{color}; background:transparent;")
+        self._base_color = color
+        self._apply_theme_color()
 
 
 class StressView(ScrollArea):
@@ -160,12 +171,15 @@ class StressView(ScrollArea):
         engine.report_ready.connect(self._on_report)
         engine.started.connect(self._on_engine_started)
         engine.stopping.connect(self._on_engine_stopping)
+        engine.paused_changed.connect(self._on_engine_paused_changed)
         qconfig.themeChanged.connect(self._refresh_theme_colors)
         self._dur_unit_idx = 0  # 持续时间单位索引（秒/分/时/天）
         self._waiting_start = False
         self._startup_busy = False   # 是否正在显示启动等待遮罩
+        self._startup_busy_serial = 0
         self._startup_configs = None # 延迟启动时暂存配置
         self._num_targets = 1
+        self._last_snapshot = None
         self._last_report = None
         self._restore_form()
         for signal in (self.targetEdit.textChanged, self.protoCombo.currentTextChanged,
@@ -213,12 +227,12 @@ class StressView(ScrollArea):
             if f.get("rate"):
                 self.rateSpin.setValue(int(f["rate"]))
             if f.get("dur"):
-                self._dur_unit_idx = int(f.get("dur_unit", 0))
+                raw_unit = int(f.get("dur_unit", 0))
+                self._dur_unit_idx = raw_unit if 0 <= raw_unit < len(self.DUR_MAX) else 0
                 self.durUnitCombo.setCurrentIndex(self._dur_unit_idx)
                 self.durSpin.setRange(1, self.DUR_MAX[self._dur_unit_idx])
                 self.durSpin.setValue(int(f["dur"]))
-            if f.get("headers"):
-                self.headersEdit.setPlainText(str(f["headers"]))
+            self.headersEdit.setPlainText(str(f.get("headers") or ""))
         except Exception:
             pass
         # 同步headers区域可见性与当前协议一致（不调用_on_proto_changed，避免重置已恢复的端口）
@@ -548,9 +562,12 @@ class StressView(ScrollArea):
 
     def _apply_last_error_style(self):
         from qfluentwidgets import setCustomStyleSheet
-        color = "#D13438" if self._has_last_error else _subtle_text_color()
-        setCustomStyleSheet(self.errLabel, f"FluentLabelBase{{color:{color};}}",
-                            f"FluentLabelBase{{color:{color};}}")
+        if self._has_last_error:
+            light_c, dark_c = "#C42B1C", "#FF99A4"
+        else:
+            light_c, dark_c = "#5E5E5E", "#A8A8A8"
+        setCustomStyleSheet(self.errLabel, f"FluentLabelBase{{color:{light_c};}}",
+                            f"FluentLabelBase{{color:{dark_c};}}")
         self.errLabel.setProperty("errStyled", True)
 
     def _wrap(self, label, widget):
@@ -587,7 +604,7 @@ class StressView(ScrollArea):
         self.mQps = MiniStat("#0078D4", card)
         self.mAvg = MiniStat("#8764B8", card)
         self.mTx = MiniStat("#00B7C3", card)
-        self.mActive = MiniStat(_subtle_text_color(), card)
+        self.mActive = MiniStat(_subtle_text_color, card)
         grid.addWidget(self._mini(L("已发送", "Sent"), self.mTotal), 0, 0)
         grid.addWidget(self._mini(L("成功", "Success"), self.mSuccess), 0, 1)
         grid.addWidget(self._mini(L("失败", "Failed"), self.mFail), 0, 2)
@@ -609,19 +626,23 @@ class StressView(ScrollArea):
         from qfluentwidgets import setCustomStyleSheet
         setCustomStyleSheet(
             self.targetsLabel,
-            "FluentLabelBase{color:#0078D4;}",
-            "FluentLabelBase{color:#0078D4;}")
+            "FluentLabelBase{color:#0067C0;}",
+            "FluentLabelBase{color:#8CCBFF;}")
         self.targetsLabel.setWordWrap(True)
         lay.addWidget(self.targetsLabel)
 
         lay.addSpacing(4)
         btn_row = QHBoxLayout()
         self.startBtn = PrimaryPushButton(L("开始测试", "Start"), card)
+        self.pauseBtn = PushButton(L("暂停", "Pause"), card)
+        self.pauseBtn.setEnabled(False)
         self.stopBtn = PushButton(L("停止测试", "Stop"), card)
         self.stopBtn.setEnabled(False)
         self.startBtn.clicked.connect(self._start)
+        self.pauseBtn.clicked.connect(self._toggle_pause)
         self.stopBtn.clicked.connect(self._stop)
         btn_row.addWidget(self.startBtn)
+        btn_row.addWidget(self.pauseBtn)
         btn_row.addWidget(self.stopBtn)
         btn_row.addStretch(1)
         lay.addLayout(btn_row)
@@ -719,11 +740,11 @@ class StressView(ScrollArea):
         self.planThreadsValue.setText(f"{count * self.threadSpin.value():,}")
         self.planThreadsValue.setToolTip(
             L(f"每目标 {self.threadSpin.value():,} 个线程 × {count:,} 个目标",
-              f"{self.threadSpin.value():,} threads per target × {count:,} targets"))
+              f"{self.threadSpin.value():,} threads per target × {count:,} target(s)"))
         self.planRateValue.setText(f"{count * self.rateSpin.value():,} QPS")
         self.planRateValue.setToolTip(
             L(f"每目标上限 {self.rateSpin.value():,} QPS × {count:,} 个目标；并非实测速率。",
-              f"{self.rateSpin.value():,} QPS cap per target × {count:,} targets; not a measured rate."))
+              f"{self.rateSpin.value():,} QPS cap per target × {count:,} target(s); not a measured rate."))
         self.planAuthorizationBar.setValue(round(100 * authorized / count) if count else 0)
 
         if invalid:
@@ -732,7 +753,7 @@ class StressView(ScrollArea):
             light_color, dark_color = "#C42B1C", "#FF99A4"
         elif not count:
             text = L("添加目标后显示授权进度。", "Add targets to see authorization progress.")
-            light_color, dark_color = "#666666", "#AAAAAA"
+            light_color, dark_color = "#5E5E5E", "#A8A8A8"
         elif authorized < count:
             text = L(f"已授权 {authorized} / {count} · 尚有目标需要确认",
                      f"Authorized {authorized} / {count} · Confirmation required")
@@ -740,7 +761,7 @@ class StressView(ScrollArea):
         else:
             text = L(f"已授权 {authorized} / {count} · 所有目标已授权",
                      f"Authorized {authorized} / {count} · All targets authorized")
-            light_color, dark_color = "#107C10", "#8CDA8C"
+            light_color, dark_color = "#0F7B0F", "#6CCB5F"
         self.planStatusLabel.setText(text)
         setCustomStyleSheet(
             self.planStatusLabel,
@@ -818,6 +839,8 @@ class StressView(ScrollArea):
             L("将删除本机保存的全部目标授权。下次测试这些目标时需要重新确认，是否继续？",
               "All saved target authorizations will be removed. You will need to confirm them again before the next test. Continue?"),
             self.window())
+        box.yesButton.setText(L("确定", "OK"))
+        box.cancelButton.setText(L("取消", "Cancel"))
         if not box.exec():
             return
         if not settings.set("authorized", []):
@@ -889,6 +912,8 @@ class StressView(ScrollArea):
                              f"Rate cap is {rate} QPS per target, {n} target(s) total (~{rate * n} QPS combined). "
                              f"Confirm again that all targets are authorized and can handle this rate."),
                            self.window())
+            w.yesButton.setText(L("确定", "OK"))
+            w.cancelButton.setText(L("取消", "Cancel"))
             if not w.exec():
                 InfoBar.warning(L("已取消", "Cancelled"),
                                 L("高速率未确认，测试已取消", "High rate not confirmed; cancelled"),
@@ -959,6 +984,7 @@ class StressView(ScrollArea):
 
         # 立即显示等待遮罩，给用户明确的"正在启动"反馈
         total_threads = configs[0]["threads"] * n
+        self._startup_busy_serial += 1
         win = self.window()
         if hasattr(win, "show_busy"):
             self._startup_busy = True
@@ -978,10 +1004,13 @@ class StressView(ScrollArea):
         # no-op instead of resurrecting the cancelled test.
         if not configs:
             return
+        serial = self._startup_busy_serial
         ok = engine.start(configs)
         if not ok:
-            self._hide_startup_busy()
+            self._hide_startup_busy(serial)
             self.startBtn.setEnabled(True)
+            self.pauseBtn.setEnabled(False)
+            self.pauseBtn.setText(L("暂停", "Pause"))
             self.stopBtn.setEnabled(False)
             self.statusLabel.setText(L("就绪", "Ready"))
             self._restore_report_after_cancelled_start()
@@ -991,11 +1020,13 @@ class StressView(ScrollArea):
             return
         self._previous_report = None
         self._previous_report_text = ""
-        # 安全超时：5秒后强制隐藏遮罩（防止异常情况下遮罩永远不消失）
-        QTimer.singleShot(5000, self._hide_startup_busy)
+        # 安全超时：5秒后强制隐藏遮罩（防止异常情况下遮罩永远不消失；按 serial 避免误关下一次启动的遮罩）
+        QTimer.singleShot(5000, lambda s=serial: self._hide_startup_busy(s))
 
-    def _hide_startup_busy(self):
-        """隐藏启动等待遮罩（确保只隐藏一次）。"""
+    def _hide_startup_busy(self, serial=None):
+        """隐藏启动等待遮罩（确保只隐藏一次，且不会误关后续启动的遮罩）。"""
+        if serial is not None and serial != self._startup_busy_serial:
+            return
         if self._startup_busy:
             self._startup_busy = False
             win = self.window()
@@ -1025,10 +1056,32 @@ class StressView(ScrollArea):
             self._startup_configs = None
             self._hide_startup_busy()
             self.startBtn.setEnabled(True)
+            self.pauseBtn.setEnabled(False)
+            self.pauseBtn.setText(L("暂停", "Pause"))
             self.stopBtn.setEnabled(False)
             self.statusLabel.setText(L("就绪", "Ready"))
             self._restore_report_after_cancelled_start()
             log.info(L("压测在启动前已取消", "Stress test cancelled before startup"))
+            return
+
+        if not engine.running:
+            win = self.window()
+            mgr = getattr(win, "_mcp_manager", None)
+            ctrl = getattr(mgr, "_controller", None) if mgr is not None else None
+            if ctrl is not None and getattr(ctrl._stress, "running", False):
+                import threading
+                self._on_engine_stopping()
+                threading.Thread(target=ctrl._stress.stop, kwargs={"wait_timeout": 5.0}, daemon=True).start()
+                log.info(L("手动停止压测", "Stress test stopped manually"))
+                return
+            self._hide_startup_busy()
+            if hasattr(win, "hide_busy"):
+                win.hide_busy()
+            self.startBtn.setEnabled(True)
+            self.pauseBtn.setEnabled(False)
+            self.pauseBtn.setText(L("暂停", "Pause"))
+            self.stopBtn.setEnabled(False)
+            self.statusLabel.setText(L("就绪", "Ready"))
             return
 
         # 如果 worker 已开始创建，停止遮罩会覆盖启动遮罩。
@@ -1040,30 +1093,59 @@ class StressView(ScrollArea):
         engine.stop()
         log.info(L("手动停止压测", "Stress test stopped manually"))
 
+    def _toggle_pause(self):
+        if not engine.running:
+            return
+        if engine.paused:
+            if engine.resume():
+                log.info(L("恢复压测任务", "Stress test resumed"))
+        else:
+            if engine.pause():
+                log.info(L("暂停压测任务", "Stress test paused"))
+
+    def _on_engine_paused_changed(self, is_paused: bool):
+        if not engine.running:
+            return
+        self.pauseBtn.setText(L("继续", "Resume") if is_paused else L("暂停", "Pause"))
+        n = self._num_targets
+        if is_paused:
+            self.statusLabel.setText(L("已暂停", "Paused") if n == 1
+                                     else L(f"已暂停 · {n} 个目标", f"Paused · {n} targets"))
+        else:
+            self.statusLabel.setText(L("运行中", "Running") if n == 1
+                                     else L(f"运行中 · {n} 个目标", f"Running · {n} targets"))
+
     def _on_engine_started(self):
         """所有 worker 线程已创建完成，更新状态文字。遮罩等真正开始跑数据时再隐藏。"""
         n = self._num_targets
+        self.startBtn.setEnabled(False)
+        self.stopBtn.setEnabled(True)
+        self.pauseBtn.setEnabled(True)
+        self.pauseBtn.setText(L("暂停", "Pause"))
         self.statusLabel.setText(L("运行中", "Running") if n == 1
                                  else L(f"运行中 · {n} 个目标", f"Running · {n} targets"))
 
     def _on_engine_stopping(self):
         """引擎正在停止（等待所有 worker 退出）。"""
         self.statusLabel.setText(L("正在停止...", "Stopping..."))
+        self.pauseBtn.setEnabled(False)
+        self.pauseBtn.setText(L("暂停", "Pause"))
         self.stopBtn.setEnabled(False)
 
     def _refresh_theme_colors(self, *_):
         """刷新中性色与语义色，避免 qfluent 重载样式后覆盖自定义颜色。"""
-        self.mActive.set_color(_subtle_text_color())
+        self.mActive.set_color(_subtle_text_color)
         from qfluentwidgets import setCustomStyleSheet
         self._apply_last_error_style()
         setCustomStyleSheet(
             self.targetsLabel,
-            "FluentLabelBase{color:#0078D4;}",
-            "FluentLabelBase{color:#0078D4;}")
+            "FluentLabelBase{color:#0067C0;}",
+            "FluentLabelBase{color:#8CCBFF;}")
         self._apply_plan_styles()
         self._refresh_plan()
 
     def _on_snapshot(self, d):
+        self._last_snapshot = dict(d)
         # 更新实时统计数据
         self.mTotal.setText(str(d["total"]))
         self.mSuccess.setText(str(d["success"]))
@@ -1096,7 +1178,10 @@ class StressView(ScrollArea):
             win.hide_busy()
 
         self.startBtn.setEnabled(True)
+        self.pauseBtn.setEnabled(False)
+        self.pauseBtn.setText(L("暂停", "Pause"))
         self.stopBtn.setEnabled(False)
+        self._last_snapshot = None
         self.statusLabel.setText(L("已完成", "Completed"))
         self.progressBar.setValue(100)
         # The live card only sees the last 500 ms snapshot: without this the

@@ -121,6 +121,9 @@ class StressEngine(QObject):
         super().__init__()
         self.running = False
         self._stop = threading.Event()
+        self._paused = threading.Event()
+        self._resume_event = threading.Event()
+        self._resume_event.set()
         self._reset()
 
     def _reset(self):
@@ -135,10 +138,57 @@ class StressEngine(QObject):
         self.config = None
         self._t0 = 0.0
         self._end = 0.0
+        self._bucket = None
+        self._paused_total = 0.0
+        self._pause_started = None
+        self._paused.clear()
+        self._resume_event.set()
         self._threads = []
         self.errors = {}             # 失败原因 -> 次数
         self.last_error = ""         # 最近一次失败原因
         self._start_event = threading.Event()  # 线程同步启动屏障
+
+    @property
+    def paused(self) -> bool:
+        return bool(self.running and self._paused.is_set())
+
+    def pause(self) -> bool:
+        if not self.running or self._stop.is_set():
+            return False
+        with self._lock:
+            if self._pause_started is None:
+                self._pause_started = time.monotonic()
+            self._paused.set()
+            self._resume_event.clear()
+        return True
+
+    def resume(self) -> bool:
+        if not self.running or self._stop.is_set():
+            return False
+        with self._lock:
+            if self._pause_started is not None:
+                dt = max(0.0, time.monotonic() - self._pause_started)
+                self._paused_total += dt
+                self._end += dt
+                self._pause_started = None
+            self._paused.clear()
+            if self._bucket is not None:
+                self._bucket.reset_after_pause()
+            self._resume_event.set()
+        return True
+
+    def _effective_elapsed_nolock(self, now: float) -> float:
+        if self._t0 <= 0.0:
+            return 0.0
+        extra = max(0.0, now - self._pause_started) if self._pause_started is not None else 0.0
+        return max(0.0, (now - self._t0) - self._paused_total - extra)
+
+    def _remaining_nolock(self, now: float) -> float:
+        if self._end <= 0.0:
+            return 0.0
+        if self._pause_started is not None:
+            return max(0.0, self._end - self._pause_started)
+        return max(0.0, self._end - now)
 
     def start(self, config: dict) -> bool:
         """启动压测。线程创建在后台线程执行，ready 信号表示所有 worker 已就绪。"""
@@ -182,6 +232,7 @@ class StressEngine(QObject):
     def _launch_workers(self, config):
         """在后台线程中创建并启动所有 worker，尽早开始发送快照让UI响应。"""
         bucket = TokenBucket(config["rate"])
+        self._bucket = bucket
         self._threads = []
         # Set the timing origin before workers are released so a short test
         # cannot expire while the launcher is still constructing threads.
@@ -202,6 +253,7 @@ class StressEngine(QObject):
     def stop(self):
         self._stop.set()
         self._start_event.set()  # 防止线程在等待启动事件时卡住
+        self._resume_event.set()  # 唤醒处于暂停状态的 worker 线程
 
     # ---------- 内部 ----------
 
@@ -247,8 +299,16 @@ class StressEngine(QObject):
                 session.close()
             return
 
-        while not self._stop.is_set() and time.monotonic() < self._end:
-            if not bucket.acquire(1.0):
+        while not self._stop.is_set():
+            if self._paused.is_set():
+                self._resume_event.wait(timeout=0.1)
+                continue
+            with self._lock:
+                if self._remaining_nolock(time.monotonic()) <= 0:
+                    break
+            if not bucket.acquire(0.2):
+                continue
+            if self._stop.is_set() or self._paused.is_set():
                 continue
             t1 = time.monotonic()
             ok = False
@@ -389,14 +449,18 @@ class StressEngine(QObject):
         stopped_at = None
         while True:
             alive = any(t.is_alive() for t in self._threads)
-            left = self._end - time.monotonic()
-            should_stop = self._stop.is_set() or left <= 0
+            now = time.monotonic()
+            with self._lock:
+                is_paused = self._paused.is_set()
+                left = self._remaining_nolock(now)
+                elapsed = self._effective_elapsed_nolock(now)
+            should_stop = self._stop.is_set() or (not is_paused and left <= 0)
             if should_stop and stop_deadline is None:
                 # 刚进入停止阶段：设置总等待截止时间（1.5秒后放弃等待）
                 stop_deadline = time.monotonic() + 1.5
                 # The test window ends here (or at the planned end); the
                 # time spent waiting for in-flight requests is not test time.
-                stopped_at = min(time.monotonic(), self._end)
+                stopped_at = min(elapsed, float(self.config["duration"]))
             if should_stop:
                 if not alive or (stop_deadline and time.monotonic() > stop_deadline):
                     break
@@ -405,22 +469,29 @@ class StressEngine(QObject):
                 continue
             with self._lock:
                 recent = list(self._recent)
+                is_paused = self._paused.is_set()
+                elapsed = self._effective_elapsed_nolock(time.monotonic())
+                dur = max(0.1, float(self.config["duration"]))
                 snap = {
                     "running": True,
+                    "paused": is_paused,
+                    "elapsed": min(elapsed, dur),
+                    "duration": float(self.config["duration"]),
                     "total": self.total,
                     "success": self.success,
                     "fail": self.fail,
                     "tx": self.bytes_tx,
-                    "qps": self._qps_nolock(),
+                    "qps": 0.0 if is_paused else self._qps_nolock(),
                     "avg": (sum(recent) / len(recent)) if recent else 0.0,
-                    "active": sum(1 for t in self._threads if t.is_alive()),
-                    "progress": min(1.0, (time.monotonic() - self._t0) / max(0.1, self.config["duration"])),
+                    "active": 0 if is_paused else sum(1 for t in self._threads if t.is_alive()),
+                    "progress": min(1.0, elapsed / dur),
                     "last_error": self.last_error,
                 }
             self.snapshot.emit(snap)
             time.sleep(poll_interval)
         # 结束：快速等待worker退出（daemon线程，1秒总超时足够）
         self._stop.set()
+        self._resume_event.set()
         deadline = time.monotonic() + 1.0
         for t in self._threads:
             remain = deadline - time.monotonic()
@@ -428,12 +499,14 @@ class StressEngine(QObject):
                 break
             t.join(timeout=min(remain, 0.3))
         self.running = False
+        self._paused.clear()
         with self._lock:
             lats = list(self.latencies)
+            final_dur = stopped_at if stopped_at is not None else self._effective_elapsed_nolock(time.monotonic())
             report = {
                 "target": self.config["target"],
                 "protocol": self.config["protocol"],
-                "duration": max(0.0, (stopped_at or time.monotonic()) - self._t0),
+                "duration": max(0.0, final_dur),
                 "total": self.total,
                 "success": self.success,
                 "fail": self.fail,
@@ -608,6 +681,28 @@ class _AdaptiveStressEngine(QObject):
             return True
         return False
 
+    @property
+    def paused(self) -> bool:
+        if self._job is not None:
+            return bool(getattr(self._job, "paused", False))
+        if self._impl is not None:
+            return bool(getattr(self._impl, "paused", False))
+        return False
+
+    def pause(self) -> bool:
+        if self._job is not None and hasattr(self._job, "pause"):
+            return bool(self._job.pause())
+        if self._impl is not None and hasattr(self._impl, "pause"):
+            return bool(self._impl.pause())
+        return False
+
+    def resume(self) -> bool:
+        if self._job is not None and hasattr(self._job, "resume"):
+            return bool(self._job.resume())
+        if self._impl is not None and hasattr(self._impl, "resume"):
+            return bool(self._impl.resume())
+        return False
+
     def stop(self):
         if self._job is not None:
             self._job.stop()
@@ -645,10 +740,12 @@ class MultiStressEngine(QObject):
     report_ready = Signal(dict)  # 聚合汇总报告（含分目标明细 targets）
     started = Signal()           # 所有 worker 线程已启动
     stopping = Signal()          # 收到停止信号，等待 worker 退出
+    paused_changed = Signal(bool)  # 暂停/恢复状态变化
 
     def __init__(self):
         super().__init__()
         self.running = False
+        self._is_paused = False
         self._children = []
         self._snaps = {}
         self._reports = {}
@@ -656,6 +753,10 @@ class MultiStressEngine(QObject):
         self._timer.setInterval(500)
         self._timer.timeout.connect(self._emit_aggregate)
         self._first_snap_emitted = False
+
+    @property
+    def paused(self) -> bool:
+        return bool(self.running and self._is_paused)
 
     def start(self, configs) -> bool:
         if isinstance(configs, dict):
@@ -672,6 +773,7 @@ class MultiStressEngine(QObject):
         self._snaps = {}
         self._reports = {}
         self._first_snap_emitted = False
+        self._is_paused = False
         self._ready_count = 0
         self._expected = len(configs)
         all_ok = False
@@ -713,9 +815,43 @@ class MultiStressEngine(QObject):
         if self._ready_count >= len(self._children):
             self.started.emit()
 
+    def pause(self) -> bool:
+        if not self.running or self._is_paused:
+            return False
+        running_children = [e for e in self._children if getattr(e, "running", False)]
+        if not running_children:
+            return False
+        paused_children = []
+        for e in running_children:
+            if hasattr(e, "pause") and e.pause():
+                paused_children.append(e)
+            else:
+                for prev in paused_children:
+                    if hasattr(prev, "resume"):
+                        prev.resume()
+                return False
+        self._is_paused = True
+        self.paused_changed.emit(True)
+        self._emit_aggregate()
+        return True
+
+    def resume(self) -> bool:
+        if not self.running or not self._is_paused:
+            return False
+        any_resumed = False
+        for e in self._children:
+            if hasattr(e, "resume") and e.resume():
+                any_resumed = True
+        if any_resumed:
+            self._is_paused = False
+            self.paused_changed.emit(False)
+            self._emit_aggregate()
+        return any_resumed
+
     def stop(self):
         if not self.running:
             return
+        self._is_paused = False
         self.stopping.emit()
         for e in self._children:
             e.stop()
@@ -756,14 +892,17 @@ class MultiStressEngine(QObject):
                 last_err = d["last_error"]
         agg = {
             "running": True,
+            "paused": self._is_paused,
+            "elapsed": max((float(d.get("elapsed", 0.0)) for d, _ in snaps), default=0.0),
+            "duration": max((float(d.get("duration", c.get("duration", 0.0) or 0.0)) for d, c in snaps), default=0.0),
             "total": sum(t["total"] for t in targets),
             "success": sum(t["success"] for t in targets),
             "fail": sum(t["fail"] for t in targets),
             "tx": sum(t["tx"] for t in targets),
-            "qps": sum(t["qps"] for t in targets),
+            "qps": 0.0 if self._is_paused else sum(t["qps"] for t in targets),
             "avg": (sum(t["avg"] * max(1, t["total"]) for t in targets)
                     / sum(max(1, t["total"]) for t in targets)),
-            "active": sum(d.get("active", 0) for d, _ in snaps),
+            "active": 0 if self._is_paused else sum(d.get("active", 0) for d, _ in snaps),
             "progress": min(d.get("progress", 0.0) for d, _ in snaps),
             "last_error": last_err,
             "targets": targets,
@@ -779,6 +918,7 @@ class MultiStressEngine(QObject):
         self._timer.stop()
         rs = [self._reports[i] for i in sorted(self._reports)]
         self.running = False
+        self._is_paused = False
         self._children = []
         self._snaps = {}
 

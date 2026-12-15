@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import secrets
 import ssl
 import threading
@@ -23,6 +24,7 @@ except ModuleNotFoundError:  # allow: python agent/hub.py
     from transport import compact_json, decode_json
 
 MAX_BODY = 64 * 1024
+_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class HubState:
@@ -73,7 +75,13 @@ class HubState:
             clean_name = str(name or "").strip()[:64]
             if not clean_name:
                 raise ValueError("agent name is required")
-            clean_id = str(agent_id or ("server-" + secrets.token_hex(6))).strip()[:64]
+            if agent_id is not None and str(agent_id).strip():
+                raw_id = str(agent_id).strip()
+                if not _AGENT_ID_RE.fullmatch(raw_id):
+                    raise ValueError("agent_id must be 1-64 characters of [A-Za-z0-9._-]")
+                clean_id = raw_id
+            else:
+                clean_id = "server-" + secrets.token_hex(6)
             if not clean_id or clean_id in self.agents:
                 raise ValueError("agent_id is empty or already exists")
             token = secrets.token_urlsafe(32)
@@ -234,12 +242,18 @@ class HubHandler(BaseHTTPRequestHandler):
             parts = self._parts()
             payload = self._read_json()
             if parts == ["v1", "agents", "register"]:
+                if not isinstance(payload, dict):
+                    raise ValueError("register payload must be an object")
                 result = self.state.register(payload.get("agent_id"), payload.get("token"), payload.get("metadata"))
                 return self._json(200, result)
             if len(parts) == 4 and parts[:2] == ["v1", "agents"] and parts[3] == "heartbeat":
+                if not isinstance(payload, dict):
+                    raise ValueError("heartbeat payload must be an object")
                 result = self.state.heartbeat(parts[2], self._bearer(), payload)
                 return self._json(200, result)
             if len(parts) == 4 and parts[:2] == ["v1", "agents"] and parts[3] == "events":
+                if not isinstance(payload, dict):
+                    raise ValueError("event payload must be an object")
                 result = self.state.event(parts[2], self._bearer(), payload)
                 return self._json(200, result)
             if parts == ["v1", "controller", "agents", "provision"]:
@@ -251,8 +265,8 @@ class HubHandler(BaseHTTPRequestHandler):
             if len(parts) == 5 and parts[:3] == ["v1", "controller", "agents"] and parts[4] == "commands":
                 self._require_controller()
                 command = payload.get("command") if isinstance(payload, dict) else None
-                if not isinstance(command, dict) or command.get("type") not in {"start", "stop", "sync_targets"}:
-                    raise ValueError("command must be a start, stop, or sync_targets object")
+                if not isinstance(command, dict) or command.get("type") not in {"start", "stop", "pause", "resume", "sync_targets"}:
+                    raise ValueError("command must be a start, stop, pause, resume, or sync_targets object")
                 item = self.state.enqueue(parts[3], command)
                 return self._json(202, item)
             return self._json(404, {"error": "not_found"})

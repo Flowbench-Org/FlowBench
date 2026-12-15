@@ -1,6 +1,7 @@
 """主窗口：FluentWindow 侧边导航 + Mica 效果。"""
 import os
 import sys
+import threading
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve,
                             QParallelAnimationGroup, QPoint,
@@ -21,7 +22,9 @@ from app.ui.busy_overlay import BusyOverlay
 from app.ui.collab_view import CollabView
 from app.ui.dashboard import DashboardView
 from app.ui.i18n import L
+from app.ui.icons import COLLAB_ICON, MONITOR_ICON, SERVER_ICON
 from app.ui.market_view import MarketView
+from app.ui.mobile_view import MobileCompanionView
 from app.ui.monitor_view import MonitorView
 from app.ui.settings_view import SettingsView
 from app.ui.stress_view import StressView
@@ -30,8 +33,9 @@ from app.ui import info_bar_fit
 # Every InfoBar wraps by pixel width, so long messages stay inside the window.
 info_bar_fit.install()
 
-MON_ICON = getattr(FIF, "DIAGNOSTICS", getattr(FIF, "HEART", FIF.DEVELOPER_TOOLS))
+MON_ICON = MONITOR_ICON
 PLUGIN_ICON = getattr(FIF, "APPLICATION", FIF.DEVELOPER_TOOLS)
+MOBILE_ICON = FIF.CONNECT
 PAGE_EXIT_MS = 150
 PAGE_TRANSITION_MS = 520
 CONTROL_REVEAL_MS = 560
@@ -47,7 +51,7 @@ def _get_icon_path():
 
 
 class MainWindow(FluentWindow):
-    def __init__(self):
+    def __init__(self, on_progress=None):
         super().__init__()
         self.setWindowTitle("FlowBench")
         # Give the dense monitoring and test pages enough horizontal room by
@@ -63,14 +67,24 @@ class MainWindow(FluentWindow):
         self._reveal_serial = 0
         self._page_animations_enabled = bool(settings.animations_enabled)
 
+        def _report(percent, zh, en):
+            if callable(on_progress):
+                on_progress(percent, zh, en)
+
+        _report(48, "初始化主页与压测模块...", "Initializing dashboard & stress test...")
         self.dashboard = DashboardView(self)
         self.stress = StressView(self)
+        _report(58, "初始化协同与节点模块...", "Initializing collab & server agents...")
         self.collab = CollabView(self)
         self.agentView = AgentView(self)
+        _report(68, "初始化监控与互联模块...", "Initializing monitor & companion...")
         self.monitor = MonitorView(self)
+        self.mobileView = MobileCompanionView(self)
+        _report(76, "初始化插件与设置页...", "Initializing plugins & settings...")
         self.market = MarketView(self)
         self.settingsView = SettingsView(self)
 
+        _report(84, "配置导航与托盘...", "Configuring navigation & tray...")
         self.init_navigation()
         self.stackedWidget.setAnimationEnabled(
             self._page_animations_enabled)
@@ -79,7 +93,10 @@ class MainWindow(FluentWindow):
         self.init_window()
         self._init_tray()
         self._init_shortcuts()
+        _report(90, "加载本地插件...", "Loading local plugins...")
         self._init_plugins()
+        self._mcp_manager = None
+        self._mobile_manager = None
 
         # BusyOverlay 创建为子控件，但初始隐藏
         # 使用 QTimer.singleShot 确保在窗口完全构建后再创建
@@ -116,9 +133,10 @@ class MainWindow(FluentWindow):
             ani.finished.connect(self._on_nav_expand_animation_finished)
         self.addSubInterface(self.dashboard, FIF.HOME, L("主页", "Home"))
         self.addSubInterface(self.stress, FIF.SPEED_HIGH, L("压力测试", "Stress Test"))
-        self.addSubInterface(self.collab, FIF.CONNECT, L("协同测试", "Collaborative"))
-        self.addSubInterface(self.agentView, getattr(FIF, "SERVER", FIF.DEVELOPER_TOOLS), L("服务器节点", "Server Agents"))
+        self.addSubInterface(self.collab, COLLAB_ICON, L("协同测试", "Collaborative"))
+        self.addSubInterface(self.agentView, SERVER_ICON, L("服务器节点", "Server Agents"))
         self.addSubInterface(self.monitor, MON_ICON, L("监控面板", "Monitor"))
+        self.addSubInterface(self.mobileView, MOBILE_ICON, L("手机互联", "Mobile Companion"))
         self.addSubInterface(self.market, PLUGIN_ICON, L("插件", "Plugins"))
         self.addSubInterface(self.settingsView, FIF.SETTING, L("设置", "Settings"),
                              NavigationItemPosition.BOTTOM)
@@ -183,6 +201,8 @@ class MainWindow(FluentWindow):
         widget = self._plugin_pages.pop(pid, None)
         if widget is None:
             return
+        if self._pending_reveal_interface is widget:
+            self._pending_reveal_interface = None
         route_key = widget.objectName()
         try:
             self.navigationInterface.removeWidget(route_key)
@@ -224,6 +244,10 @@ class MainWindow(FluentWindow):
         monitor_action.triggered.connect(self.go_monitor)
         tray_menu.addAction(monitor_action)
 
+        mobile_action = Action(MOBILE_ICON, L("手机互联", "Mobile Companion"), self)
+        mobile_action.triggered.connect(self.go_mobile)
+        tray_menu.addAction(mobile_action)
+
         market_action = Action(PLUGIN_ICON, L("插件", "Plugins"), self)
         market_action.triggered.connect(self.go_market)
         tray_menu.addAction(market_action)
@@ -243,14 +267,15 @@ class MainWindow(FluentWindow):
 
     def _init_shortcuts(self):
         """注册全局页面快捷键，并保存引用避免被 Qt 回收。"""
-        # Ctrl+1..6 follow the order of the sidebar.
+        # Ctrl+1..7 follow the order of the sidebar.
         bindings = (
             ("Ctrl+1", self.go_dashboard),
             ("Ctrl+2", self.go_stress),
             ("Ctrl+3", self.go_collab),
             ("Ctrl+4", self.go_agents),
             ("Ctrl+5", self.go_monitor),
-            ("Ctrl+6", self.go_market),
+            ("Ctrl+6", self.go_mobile),
+            ("Ctrl+7", self.go_market),
             ("Ctrl+,", self.go_settings),
         )
         self._page_shortcuts = []
@@ -300,11 +325,83 @@ class MainWindow(FluentWindow):
         self.raise_()
         self.activateWindow()
 
+    def _stop_agent_relay(self):
+        """Close any active Server Agents relay client cleanly on app exit."""
+        view = getattr(self, "agentView", None)
+        client = getattr(view, "_relay_client", None) if view is not None else None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
     def _quit_app(self):
         """从托盘退出应用。"""
+        self.stop_embedded_mcp()
+        self.stop_mobile_companion()
+        self._stop_agent_relay()
         self.tray_icon.hide()
         from PySide6.QtWidgets import QApplication
         QApplication.quit()
+
+    def ensure_mobile_companion(self):
+        """Lazily create the LAN/Tailscale mobile companion manager attached to this window."""
+        if self._mobile_manager is None:
+            from app.services.mobile_companion import EmbeddedMobileCompanionManager
+            self._mobile_manager = EmbeddedMobileCompanionManager(self)
+        return self._mobile_manager
+
+    def start_mobile_companion_if_enabled(self):
+        """Start the built-in LAN Mobile Companion server off the GUI thread if enabled."""
+        if not bool(settings.mobile_enabled):
+            return
+        mgr = self.ensure_mobile_companion()
+        if hasattr(self, "mobileView"):
+            self.mobileView._connect_manager_signal()
+
+        def _bg():
+            try:
+                mgr.start()
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True, name="flowbench-mobile-autostart").start()
+
+    def stop_mobile_companion(self):
+        """Stop the built-in LAN Mobile Companion server if it is running."""
+        mgr = getattr(self, "_mobile_manager", None)
+        if mgr is not None:
+            try:
+                mgr.stop()
+            except Exception:
+                pass
+
+    def ensure_mcp_manager(self):
+        """Lazily create the embedded MCP server manager attached to this window."""
+        if self._mcp_manager is None:
+            from app.mcp.gui_bridge import EmbeddedMCPManager
+            self._mcp_manager = EmbeddedMCPManager(self)
+        return self._mcp_manager
+
+    def start_embedded_mcp_if_enabled(self):
+        """Start the built-in HTTP MCP server if enabled in settings."""
+        if not bool(settings.mcp_enabled):
+            return
+        try:
+            self.ensure_mcp_manager().start()
+        except Exception:
+            pass
+        if hasattr(self, "settingsView") and hasattr(self.settingsView, "_refresh_mcp_status"):
+            self.settingsView._refresh_mcp_status()
+
+    def stop_embedded_mcp(self):
+        """Stop the built-in HTTP MCP server if it is running."""
+        mgr = getattr(self, "_mcp_manager", None)
+        if mgr is not None:
+            try:
+                mgr.stop()
+            except Exception:
+                pass
 
     def closeEvent(self, event):
         """重写关闭事件，根据配置决定最小化到托盘还是退出。"""
@@ -313,6 +410,10 @@ class MainWindow(FluentWindow):
             self.hide()
             QTimer.singleShot(0, self._minimize_to_tray)
         else:
+            self.stop_embedded_mcp()
+            self.stop_mobile_companion()
+            self._stop_agent_relay()
+            self.tray_icon.hide()
             event.accept()
 
     def _minimize_to_tray(self):
@@ -482,9 +583,13 @@ class MainWindow(FluentWindow):
                 self._finish_control_reveal(state)
 
         states = [state for state in states if state in self._control_reveals]
-        stagger = max(28, min(
-            85, MAX_STAGGER_SPAN_MS // max(1, len(states) - 1)))
-        max_delay = (len(states) - 1) * stagger
+        count = len(states)
+        if count > 1:
+            span = min(MAX_STAGGER_SPAN_MS, (count - 1) * 85)
+            delays = [round(index * span / (count - 1)) for index in range(count)]
+        else:
+            delays = [0] * count
+        max_delay = delays[-1] if delays else 0
         for index, state in enumerate(states):
             try:
                 state[0].move(state[3].startValue())
@@ -492,7 +597,7 @@ class MainWindow(FluentWindow):
                 self._finish_control_reveal(state)
                 continue
             QTimer.singleShot(
-                index * stagger,
+                delays[index],
                 lambda state=state: self._start_control_reveal(state))
 
         # Animation callbacks can be lost when a Qt object is recreated during
@@ -678,6 +783,9 @@ class MainWindow(FluentWindow):
     def go_monitor(self):
         self._go_to(self.monitor)
 
+    def go_mobile(self):
+        self._go_to(self.mobileView)
+
     def go_market(self):
         self._go_to(self.market)
 
@@ -731,11 +839,17 @@ class MainWindow(FluentWindow):
         self._ensure_overlay()
     
     def _ensure_correct_size(self):
-        """确保窗口尺寸正确（仅在窗口比默认尺寸小时调整，不覆盖用户手动调整）。"""
+        """确保窗口尺寸正确（仅在窗口比默认尺寸小时调整，不覆盖用户手动调整，且不超过屏幕可用区）。"""
         if self.isVisible() and not self.isMaximized() and not self.isMinimized():
             current = self.size()
-            target = self._default_size
-            # 如果当前尺寸比默认小，才调整（避免覆盖用户手动放大）
+            target = QSize(self._default_size)
+            screen = self.screen() or QGuiApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                if avail.width() > 0 and avail.height() > 0:
+                    target.setWidth(min(target.width(), avail.width()))
+                    target.setHeight(min(target.height(), avail.height()))
+            # 如果当前尺寸比目标小，才调整（避免覆盖用户手动放大）
             if current.width() < target.width() or current.height() < target.height():
                 self.resize(target)
 

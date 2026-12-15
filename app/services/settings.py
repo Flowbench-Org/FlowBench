@@ -69,6 +69,16 @@ class AppSettings:
         "agent_removed_servers": {},  # 按控制通道保存本机已删除的服务器
         "github_login": "",           # 最近一次成功授权的 GitHub 登录名（离线识别作者）
         "engine": "auto",             # 本地压测引擎：auto / rust / python（原生 Rust 引擎，见 ENGINE.md）
+        "mcp_enabled": False,         # 是否在桌面应用中启用内置 HTTP MCP 服务器
+        "mcp_host": "127.0.0.1",      # 内置 MCP 服务器监听地址（默认仅本机回环）
+        "mcp_port": 8765,             # 内置 MCP 服务器监听端口
+        "mcp_token": "",              # 内置 MCP 服务器可选 Bearer 访问令牌（不纳入安全备份）
+        "mobile_enabled": False,      # 是否启用手机互联（局域网/Tailscale）服务
+        "mobile_port": 18765,         # 手机互联服务监听端口
+        "mobile_allow_control": True, # 是否允许已配对手机控制任务启停/暂停
+        "mobile_allow_power": False,  # 是否允许已配对手机远程关闭电脑（默认关闭，需手动开启）
+        "mobile_preferred_ip": "",    # 优先展示在二维码中的局域网/Tailscale IP（空=自动）
+        "mobile_paired_devices": [],  # 已配对手机设备（仅存 token_hash 与设备元数据，不纳入安全备份）
     }
 
     def __init__(self):
@@ -132,13 +142,34 @@ class AppSettings:
             except ValueError:
                 clean[key] = copy.deepcopy(cls.DEFAULTS[key])
 
-        for key in ("disclaimer_accepted", "tray_notified"):
+        for key in ("disclaimer_accepted", "tray_notified", "mcp_enabled",
+                    "mobile_enabled", "mobile_allow_control", "mobile_allow_power"):
             if type(raw.get(key, cls.DEFAULTS[key])) is not bool:
                 clean[key] = cls.DEFAULTS[key]
 
-        for key in ("log_dir", "skip_version", "github_token", "github_login"):
+        for key in ("log_dir", "skip_version", "github_token", "github_login",
+                    "mcp_host", "mcp_token", "mobile_preferred_ip"):
             if type(raw.get(key, cls.DEFAULTS[key])) is not str:
                 clean[key] = cls.DEFAULTS[key]
+
+        mcp_port = raw.get("mcp_port", cls.DEFAULTS["mcp_port"])
+        if type(mcp_port) is not int or not (1024 <= mcp_port <= 65535):
+            clean["mcp_port"] = cls.DEFAULTS["mcp_port"]
+
+        mobile_port = raw.get("mobile_port", cls.DEFAULTS["mobile_port"])
+        if type(mobile_port) is not int or not (1024 <= mobile_port <= 65535):
+            clean["mobile_port"] = cls.DEFAULTS["mobile_port"]
+
+        paired = raw.get("mobile_paired_devices", cls.DEFAULTS["mobile_paired_devices"])
+        if type(paired) is not list:
+            clean["mobile_paired_devices"] = []
+        else:
+            clean["mobile_paired_devices"] = [
+                copy.deepcopy(item) for item in paired
+                if type(item) is dict
+                and type(item.get("device_id")) is str and item["device_id"].strip()
+                and type(item.get("token_hash")) is str and item["token_hash"].strip()
+            ]
 
         if raw.get("engine") not in ("auto", "rust", "python"):
             clean["engine"] = cls.DEFAULTS["engine"]

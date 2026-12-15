@@ -15,12 +15,12 @@ import weakref
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSize, QThread, Qt,
+from PySide6.QtCore import (QEvent, QLocale, QPoint, QPointF, QRect, QRectF, QSize, QThread, Qt,
                             QTimer, Signal)
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QRegion
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (Action, BodyLabel, CaptionLabel, CheckableMenu, CheckBox,
-                            FluentIcon, HyperlinkButton, IconWidget, InfoBarIcon,
+                            FluentIcon, FluentTranslator, HyperlinkButton, IconWidget, InfoBarIcon,
                             LineEdit, MenuIndicatorType, MessageBox, PrimaryPushButton,
                             PushButton, SubtitleLabel, Theme, ToolTipFilter,
                             ToolTipPosition, TransparentPushButton, TransparentToolButton,
@@ -47,6 +47,8 @@ class StepWorker(QThread):
         self._fn = fn
         self._cancel = False
         self._last = (-1, 0.0)
+        self._failure = None
+        self.finished.connect(self._deliver_result, Qt.QueuedConnection)
 
     def cancel(self):
         self._cancel = True
@@ -60,17 +62,20 @@ class StepWorker(QThread):
 
     def run(self):
         try:
-            result = self._fn(self._progress, lambda: self._cancel)
+            self._result = self._fn(self._progress, lambda: self._cancel)
         except core.AppInUseError as exc:
-            self.failed.emit("in_use", exc)
+            self._failure = ("in_use", exc)
         except core.InstallCancelled as exc:
-            self.failed.emit("cancelled", exc)
-        except core.InstallError as exc:
-            self.failed.emit("error", exc)
-        except Exception as exc:            # unexpected: still report it
-            self.failed.emit("error", exc)
+            self._failure = ("cancelled", exc)
+        except Exception as exc:
+            self._failure = ("error", exc)
+
+    def _deliver_result(self):
+        # Retry and close handlers may immediately dispose of this thread.
+        if self._failure is not None:
+            self.failed.emit(*self._failure)
         else:
-            self.succeeded.emit(result)
+            self.succeeded.emit(self._result)
 
 
 def motion_enabled(platform) -> bool:
@@ -235,7 +240,34 @@ class InstallerWindow(FramelessWindow):
         self.titleBar.languageButton.setAccessibleName("语言 · Language")
         self._overlay = visuals.FadeOverlay(self)
         self._shown_once = False
+        self._fluent_translator = None
+        self._apply_fluent_translator(self.chinese)
+        self.destroyed.connect(self._remove_fluent_translator)
         qconfig.themeChanged.connect(self._on_theme_changed)
+
+    def _apply_fluent_translator(self, chinese: bool):
+        app = QApplication.instance()
+        if app is None:
+            return
+        if self._fluent_translator is not None:
+            try:
+                app.removeTranslator(self._fluent_translator)
+                self._fluent_translator.deleteLater()
+            except RuntimeError:
+                pass
+            self._fluent_translator = None
+        translator = FluentTranslator(QLocale("zh_CN" if chinese else "en_US"), self)
+        app.installTranslator(translator)
+        self._fluent_translator = translator
+
+    def _remove_fluent_translator(self, *_):
+        app = QApplication.instance()
+        if app is not None and self._fluent_translator is not None:
+            try:
+                app.removeTranslator(self._fluent_translator)
+            except RuntimeError:
+                pass
+        self._fluent_translator = None
 
     # -- text ---------------------------------------------------------------
 
@@ -254,6 +286,7 @@ class InstallerWindow(FramelessWindow):
             return
         self._crossfade()
         self.chinese = chinese
+        self._apply_fluent_translator(chinese)
         for widget, setter, zh, en in self._texts:
             getattr(widget, setter)(zh if chinese else en)
         self.retranslate()
@@ -278,6 +311,7 @@ class InstallerWindow(FramelessWindow):
             action.triggered.connect(self._on_language_action)
             menu.addAction(action)
         self._language_menu = menu
+        menu.aboutToHide.connect(menu.deleteLater)
         button = self.titleBar.languageButton
         width = menu.sizeHint().width()
         menu.exec(button.mapToGlobal(QPoint(button.width() - width + 12, button.height())))
@@ -707,10 +741,12 @@ class SetupWindow(InstallerWindow):
         self.clock.boost(0.6)
 
     def chosen_target(self) -> Path:
-        return Path(self.pathEdit.text().strip().strip('"'))
+        raw = self.pathEdit.text().strip().strip('"')
+        return Path(raw) if raw else Path()
 
     def _browse(self):
-        start = str(self.chosen_target().parent)
+        target = self.chosen_target()
+        start = str(target.parent) if target.is_absolute() else str(self.default_target.parent)
         chosen = QFileDialog.getExistingDirectory(
             self, self.t("选择安装位置", "Choose install location"), start)
         if chosen:
@@ -739,9 +775,9 @@ class SetupWindow(InstallerWindow):
             return
         self._locationTimer.stop()
         target = self.chosen_target()
-        existing = core.read_marker(target) if target.is_dir() else {}
+        existing = core.read_marker(target) if (target.is_absolute() and target.is_dir()) else {}
         installed = existing.get("version") or ""
-        present = bool(installed) or (target / core.APP_EXE).is_file()
+        present = bool(installed) or (target.is_absolute() and (target / core.APP_EXE).is_file())
         notes = []
         if present:
             self.installButton.setText(self.t("重新安装", "Reinstall") if installed == self.version
@@ -757,10 +793,11 @@ class SetupWindow(InstallerWindow):
             links = self.platform.shortcut_paths()
             self.desktopCheck.setChecked(Path(links["desktop"]).exists() or not present)
         for entry in self._legacy_installs():
+            old_name = f"FlowBench {entry.get('version') or ''}".strip()
             notes.append(self.t(
-                f"检测到旧版 FlowBench {entry.get('version') or ''}（{entry['location']}），"
+                f"检测到旧版 {old_name}（{entry['location']}），"
                 "安装完成后会自动卸载它，Windows 可能会请求一次管理员确认。",
-                f"An older FlowBench {entry.get('version') or ''} was found in {entry['location']}. "
+                f"An older {old_name} was found in {entry['location']}. "
                 "It will be removed after installing; Windows may ask for administrator approval once."))
         self.noteLabel.setText("\n".join(notes))
         self.noteLabel.setVisible(bool(notes))
@@ -793,6 +830,8 @@ class SetupWindow(InstallerWindow):
     # -- wizard flow ---------------------------------------------------------
 
     def start_install(self):
+        if self.busy:
+            return
         self._locationTimer.stop()
         target = self.chosen_target()
         try:
@@ -854,6 +893,8 @@ class SetupWindow(InstallerWindow):
         if not self.update_mode:
             self.stopButton.setEnabled(stage)
             self._render_progress()
+        if self.worker is not None:
+            self.worker.deleteLater()
         self.worker = StepWorker(work, self)
         self.worker.progressed.connect(self._on_progress)
         self.worker.succeeded.connect(self._on_success)
@@ -959,7 +1000,7 @@ class SetupWindow(InstallerWindow):
                           "uninstall it from Settings → Apps.")
         if kind == "shortcut":
             return self.t(f"快捷方式创建失败：{subject}", f"Could not create the shortcut {subject}")
-        return self.t("没能写入“应用和功能”里的卸载信息。",
+        return self.t("没能写入“设置 → 应用”里的卸载信息。",
                       "Could not register FlowBench in Settings → Apps.")
 
     def _on_failure(self, kind: str, exc):
@@ -1004,10 +1045,14 @@ class SetupWindow(InstallerWindow):
                 return
             self.phase = "installing"
             self._render_progress()
+            self._run_steps(stage=self._retry_stage)
+            return
+        self.phase = "updating"
+        self._render_update()
+        if self._retry_stage:
+            self.start_update()
         else:
-            self.phase = "updating"
-            self._render_update()
-        self._run_steps(stage=self._retry_stage)
+            self._run_steps(stage=False)
 
     def _finish(self):
         self.finished.emit(True)
@@ -1088,6 +1133,8 @@ class SetupWindow(InstallerWindow):
         self.percentLabel.setText("" if failed else f"{self._progress[0]}%")
 
     def start_update(self):
+        if self.busy:
+            return
         self.session = SetupSession(self.payload, self.info, self.target,
                                     desktop_shortcut=None, update=True,
                                     platform=self.platform)
@@ -1098,8 +1145,9 @@ class SetupWindow(InstallerWindow):
             if pid:
                 progress(0, "")
                 if not platform.wait_for_exit(pid, timeout):
-                    raise core.AppInUseError("FlowBench did not exit.",
-                                             "FlowBench 没有退出，请手动退出后点“重试”。")
+                    raise core.AppInUseError(
+                        "FlowBench did not exit. Quit it manually, then click Retry.",
+                        "FlowBench 没有退出，请手动退出后点“重试”。")
             session.stage(progress, cancelled)
             session.activate(progress)
             return session.finalize(progress)
@@ -1108,6 +1156,8 @@ class SetupWindow(InstallerWindow):
         self._staging = True
         self.phase = "updating"
         self._render_update()
+        if self.worker is not None:
+            self.worker.deleteLater()
         self.worker = StepWorker(work, self)
         self.worker.progressed.connect(self._on_progress)
         self.worker.succeeded.connect(self._on_success)
@@ -1138,6 +1188,9 @@ class SetupWindow(InstallerWindow):
                 # Cancel extraction, then close once the worker has cleaned up.
                 self._close_after_cancel = True
                 self.worker.cancel()
+            event.ignore()
+            return
+        if self.worker is not None and self.worker.isRunning():
             event.ignore()
             return
         if self.session and not self.succeeded:

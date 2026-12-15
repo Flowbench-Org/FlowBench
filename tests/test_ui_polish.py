@@ -336,6 +336,50 @@ class ChartZoomTests(unittest.TestCase):
         # Already showing everything: the wheel scrolls the page instead.
         self.assertFalse(self.wheel(0.5, -1))
 
+    def test_hover_shows_marker_dots_and_callout_and_clears_on_leave(self):
+        from PySide6.QtGui import QMouseEvent
+
+        self.chart.add_series("内存 %", "#8764B8", " %")
+        mem = [50.0 + (i % 10) for i in range(60)]
+        self.chart.set_data({"CPU %": self.data, "内存 %": mem})
+        self.wait(30)
+
+        before = self.chart.grab().toImage()
+        self.assertIsNone(self.chart.hover_state())
+
+        plot = self.chart.chart().plotArea()
+        target_pt = self.chart._chart_to_view(
+            QPointF(plot.left() + plot.width() * 0.5, plot.center().y())
+        )
+        move_ev = QMouseEvent(
+            QMouseEvent.Type.MouseMove, target_pt,
+            self.chart.viewport().mapToGlobal(target_pt.toPoint()).toPointF(),
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(self.chart.viewport(), move_ev)
+        self.wait(30)
+
+        state = self.chart.hover_state()
+        self.assertIsNotNone(state)
+        self.assertEqual(len(state["items"]), 2)
+        idx = state["items"][0]["index"]
+        self.assertEqual(state["items"][0]["label"], "CPU")
+        self.assertEqual(state["items"][0]["value_text"], f"{self.data[idx]:.1f}%")
+        self.assertEqual(state["items"][1]["label"], "内存")
+        self.assertEqual(state["items"][1]["value_text"], f"{mem[idx]:.1f}%")
+        self.assertNotEqual(self.chart.grab().toImage(), before)
+
+        # Updating data while hovered refreshes the displayed hover values live.
+        updated_cpu = [77.5] * 60
+        self.chart.set_data({"CPU %": updated_cpu, "内存 %": mem})
+        self.wait(20)
+        self.assertEqual(self.chart.hover_state()["items"][0]["value_text"], "77.5%")
+
+        # Leaving the chart clears the hover dots and floating value card.
+        QApplication.sendEvent(self.chart, QEvent(QEvent.Type.Leave))
+        self.wait(20)
+        self.assertIsNone(self.chart.hover_state())
+
 
 class ReportDurationTests(unittest.TestCase):
     def test_duration_excludes_waiting_for_in_flight_requests(self):

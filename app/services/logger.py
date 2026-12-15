@@ -68,7 +68,15 @@ class AuditLog:
                 data = "\n".join(lines)
 
         # 用户若恰好选择了当前日志文件本身，不要用写模式把源文件截断。
-        if os.path.abspath(path) == os.path.abspath(self.file_path):
+        same_target = False
+        try:
+            same_target = os.path.samefile(path, self.file_path)
+        except OSError:
+            same_target = (
+                os.path.normcase(os.path.realpath(path))
+                == os.path.normcase(os.path.realpath(self.file_path))
+            )
+        if same_target:
             return len(data.splitlines())
         with open(path, "w", encoding="utf-8") as f:
             f.write(data)

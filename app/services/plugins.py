@@ -154,11 +154,12 @@ class PluginContext:
         return data.get(self.plugin_id, {}).get(key, default)
 
     def set(self, key, value):
-        data = dict(settings.plugin_data or {})
-        slot = dict(data.get(self.plugin_id, {}))
-        slot[key] = value
-        data[self.plugin_id] = slot
-        settings.set("plugin_data", data)
+        with settings._lock:
+            data = dict(settings.plugin_data or {})
+            slot = dict(data.get(self.plugin_id, {}))
+            slot[key] = value
+            data[self.plugin_id] = slot
+            settings.set("plugin_data", data)
 
     # ---------- 扩展注册（on_load 中调用） ----------
     def register_protocol(self, name: str, handler):
@@ -370,6 +371,7 @@ class PluginManager(QObject):
         避免设置页刷新时把已加载插件重置为未加载。"""
         old = {r.pid: r for r in self._records}
         self._records = []
+        seen_pids = set()
         root = plugins_dir()
         try:
             entries = sorted(os.listdir(root))
@@ -378,13 +380,16 @@ class PluginManager(QObject):
         for entry in entries:
             path = os.path.join(root, entry)
             main_py = None
-            if entry.lower().endswith(".py") and entry.lower() != "__init__.py":
+            if os.path.isfile(path) and entry.lower().endswith(".py") and entry.lower() != "__init__.py":
                 main_py = path
             elif os.path.isdir(path) and os.path.isfile(os.path.join(path, "main.py")):
                 main_py = os.path.join(path, "main.py")
             if main_py:
                 fresh = _PluginRecord(main_py)
-                prev = old.get(fresh.pid)
+                if fresh.pid in seen_pids:
+                    continue
+                seen_pids.add(fresh.pid)
+                prev = old.pop(fresh.pid, None)
                 if prev is not None:
                     # A plugin can be replaced from a single file with a
                     # folder plugin (or vice versa) while keeping its ID.
@@ -492,13 +497,14 @@ class PluginManager(QObject):
     # ---------- 启停 / 导入 / 删除 ----------
     def set_enabled(self, pid: str, enabled: bool):
         """启用/禁用插件（禁用立即卸载，启用立即加载）。"""
-        dis = set(settings.plugins_disabled or [])
-        if enabled:
-            dis.discard(pid)
-        else:
-            dis.add(pid)
-        if not settings.set("plugins_disabled", sorted(dis)):
-            return False
+        with settings._lock:
+            dis = set(settings.plugins_disabled or [])
+            if enabled:
+                dis.discard(pid)
+            else:
+                dis.add(pid)
+            if not settings.set("plugins_disabled", sorted(dis)):
+                return False
         if not enabled:
             self.unload(pid)
         else:
@@ -530,25 +536,29 @@ class PluginManager(QObject):
         base = os.path.basename(os.path.abspath(src).rstrip("\\/"))
         if not base or base in (".", ".."):
             return False, L("无效的插件路径", "Invalid plugin path")
+
+        # Validate source before unloading an existing plugin or touching settings.
+        is_dir = os.path.isdir(src)
+        if is_dir:
+            if not os.path.isfile(os.path.join(src, "main.py")):
+                return False, L("文件夹插件必须包含 main.py", "Folder plugin must contain main.py")
+        else:
+            if not src.lower().endswith(".py"):
+                return False, L("仅支持 .py 插件文件", "Only .py plugin files supported")
+            if base.lower() == "__init__.py":
+                return False, L("无效的插件路径", "Invalid plugin path")
+
         dst = os.path.join(root, base)
 
         # 先计算目标 pid，如果已加载则先卸载（Windows 下文件会被占用，必须先释放）
-        target_pid = os.path.splitext(base)[0] if base.lower().endswith(".py") else base
+        target_pid = os.path.splitext(base)[0] if not is_dir else base
         existing = self.record(target_pid)
         if existing is not None and existing.plugin is not None:
             self.unload(target_pid)
 
-        # 安装/更新即视为启用，从禁用列表移除
-        dis = set(settings.plugins_disabled or [])
-        if target_pid in dis:
-            dis.discard(target_pid)
-            settings.set("plugins_disabled", sorted(dis))
-
         entry = None
         try:
-            if os.path.isdir(src):
-                if not os.path.isfile(os.path.join(src, "main.py")):
-                    return False, L("文件夹插件必须包含 main.py", "Folder plugin must contain main.py")
+            if is_dir:
                 # Importing a folder that is already inside the plugin
                 # directory must not delete its own source before copying.
                 same_path = (os.path.normcase(os.path.abspath(src))
@@ -557,16 +567,26 @@ class PluginManager(QObject):
                     if os.path.exists(dst):
                         shutil.rmtree(dst)
                     shutil.copytree(src, dst)
+                alt_file = os.path.join(root, f"{target_pid}.py")
+                if os.path.isfile(alt_file):
+                    os.remove(alt_file)
                 entry = os.path.join(dst, "main.py")
             else:
-                if not src.lower().endswith(".py"):
-                    return False, L("仅支持 .py 插件文件", "Only .py plugin files supported")
                 # 源和目标相同则跳过复制（文件已就位）
                 if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dst)):
                     shutil.copy2(src, dst)
+                alt_dir = os.path.join(root, target_pid)
+                if os.path.isdir(alt_dir) and os.path.isfile(os.path.join(alt_dir, "main.py")):
+                    shutil.rmtree(alt_dir)
                 entry = dst
         except Exception as e:
             return False, L(f"复制失败：{e}", f"Copy failed: {e}")
+
+        # 安装/更新成功后视为启用，从禁用列表移除
+        dis = set(settings.plugins_disabled or [])
+        if target_pid in dis:
+            dis.discard(target_pid)
+            settings.set("plugins_disabled", sorted(dis))
 
         self.discover()
         rec = self.record(target_pid)

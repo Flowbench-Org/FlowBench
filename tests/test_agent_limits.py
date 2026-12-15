@@ -343,6 +343,9 @@ class GenerateNodeTests(unittest.TestCase):
         self.assertEqual(dialog.limits(), {"max_rate": 800, "max_duration": 7200, "max_threads": 128,
                                            "max_packet_size": 65536})
         self.assertEqual(dialog.threadLimitSpin.maximum(), 1024)       # like the Stress page
+        self.assertFalse(dialog.auto_start())
+        dialog.autoStartSwitch.setChecked(True)
+        self.assertTrue(dialog.auto_start())
 
     def test_bundles_write_the_chosen_limits(self):
         from types import SimpleNamespace
@@ -377,7 +380,86 @@ class GenerateNodeTests(unittest.TestCase):
                 self.assertTrue("800" in readme and "7200" in readme and "128" in readme, readme)
         with zipfile.ZipFile(folder / "default.zip") as bundle:
             config = json.loads(bundle.read("linux/agent.json"))
+            self.assertNotIn("linux/install-autostart.sh", bundle.namelist())
+            self.assertNotIn("windows/install-autostart.cmd", bundle.namelist())
         self.assertEqual(config["max_rate"], 100)
+
+    def test_bundles_include_autostart_scripts_when_enabled(self):
+        from types import SimpleNamespace
+        from app.ui.agent_view import AgentView
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        exe, hub = folder / "FlowBench-Agent.exe", folder / "FlowBench-Hub.exe"
+        exe.write_bytes(b"MZ agent")
+        hub.write_bytes(b"MZ hub")
+        with patch.object(AgentView, "_node_payload_paths", return_value=(exe, ROOT)), \
+                patch.object(AgentView, "_hub_exe_path", return_value=hub):
+            view = AgentView()
+            view._poll_timer.stop()
+            self.addCleanup(view.deleteLater)
+            r1 = view._generate_relay_package(
+                "hk-node-01", "mqtt://broker.hivemq.com:8000/" + "r" * 20,
+                "controller-token-1234567890", folder / "relay-auto.zip", auto_start=True,
+            )
+            r2 = view._generate_all_in_one_package(
+                "all-node-02", "203.0.113.5", 8787, folder / "all-auto.zip", auto_start=True,
+            )
+            view.hubEdit.setText("https://hub.example.com")
+            client = SimpleNamespace(provision_agent=lambda name: {
+                "agent_id": "server-abc123", "token": "agent-token-1234567890"})
+            r3 = view._provision_and_package(client, "hub-node-03", folder / "hub-auto.zip", auto_start=True)
+
+        self.assertTrue(r1["auto_start"] and r2["auto_start"] and r3["auto_start"])
+        self.assertEqual(r1["name"], "hk-node-01")
+        self.assertEqual(r2["name"], "all-node-02")
+        self.assertEqual(r3["name"], "hub-node-03")
+
+        cases = (
+            ("relay-auto.zip", "hk-node-01", "start-agent.sh", "start-agent.cmd"),
+            ("all-auto.zip", "all-node-02", "start-all.sh", "start-all.cmd"),
+            ("hub-auto.zip", "hub-node-03", "start-agent.sh", "start-agent.cmd"),
+        )
+        for zip_name, node_label, linux_entry, win_entry in cases:
+            with self.subTest(bundle=zip_name), zipfile.ZipFile(folder / zip_name) as bundle:
+                names = set(bundle.namelist())
+                for req in (
+                    "linux/install-autostart.sh",
+                    "linux/uninstall-autostart.sh",
+                    "windows/install-autostart.cmd",
+                    "windows/uninstall-autostart.cmd",
+                ):
+                    self.assertIn(req, names)
+
+                # Linux scripts must have executable mode 0755 and LF line endings
+                for sh_path in ("linux/install-autostart.sh", "linux/uninstall-autostart.sh"):
+                    zinfo = bundle.getinfo(sh_path)
+                    self.assertEqual((zinfo.external_attr >> 16) & 0o777, 0o755)
+                    raw = bundle.read(sh_path)
+                    self.assertNotIn(b"\r\n", raw)
+
+                lin_inst = bundle.read("linux/install-autostart.sh").decode("utf-8")
+                self.assertIn(f'ENTRY="$DIR/{linux_entry}"', lin_inst)
+                self.assertIn(f"Description=FlowBench Server Node ({node_label})", lin_inst)
+                self.assertIn("systemctl enable --now", lin_inst)
+                self.assertIn("@reboot", lin_inst)
+
+                lin_entry_text = bundle.read(f"linux/{linux_entry}").decode("utf-8")
+                self.assertIn("install-autostart.sh", lin_entry_text)
+                self.assertIn("FLOWBENCH_FROM_AUTOSTART", lin_entry_text)
+
+                win_inst = bundle.read("windows/install-autostart.cmd").decode("utf-8")
+                self.assertIn(f'set "ENTRY_CMD={win_entry}"', win_inst)
+                self.assertIn("schtasks /Create", win_inst)
+                self.assertIn("CurrentVersion\\Run", win_inst)
+
+                win_entry_text = bundle.read(f"windows/{win_entry}").decode("utf-8")
+                self.assertIn("install-autostart.cmd", win_entry_text)
+                self.assertIn("FLOWBENCH_FROM_AUTOSTART", win_entry_text)
+
+                readme = bundle.read("README.txt").decode("utf-8")
+                self.assertIn("uninstall-autostart.cmd", readme)
+                self.assertIn("uninstall-autostart.sh", readme)
 
 
 if __name__ == "__main__":

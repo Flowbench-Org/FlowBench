@@ -16,6 +16,12 @@ class TokenBucket:
         self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
         self.last = now
 
+    def reset_after_pause(self):
+        """暂停恢复时重置令牌桶时间戳，避免恢复瞬间产生双倍突发流量。"""
+        with self._cond:
+            self.last = time.monotonic()
+            self.tokens = min(self.tokens, 1.0)
+
     def acquire(self, timeout: float = 1.0) -> bool:
         """获取一个令牌；超时返回 False。"""
         deadline = time.monotonic() + timeout

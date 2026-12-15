@@ -3,6 +3,15 @@ import os
 import sys
 import tempfile
 
+# Early headless MCP dispatch: allows `python main.py --mcp [...]` or
+# `FlowBench.exe --mcp [...]` to run as an MCP server without initializing Qt
+# or competing for the GUI single-instance lock.
+if "--mcp" in sys.argv[1:]:
+    _mcp_idx = sys.argv.index("--mcp", 1)
+    _mcp_argv = sys.argv[1:_mcp_idx] + sys.argv[_mcp_idx + 1:]
+    from mcp_server import main as _mcp_main
+    sys.exit(_mcp_main(_mcp_argv))
+
 # 崩溃诊断：C 层闪退（如 paho-mqtt 线程崩溃、Qt 访问违例）时把所有线程堆栈写入 crash.log
 import faulthandler
 _crash_log_dir = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FlowBench", "logs")
@@ -262,128 +271,153 @@ def main():
 
     splash = create_splash()  # 这是双击后用户看到的第一样东西
 
-    # 便捷函数：设置进度 + 双语状态文字
+    # 便捷函数：设置进度 + 双语状态文字（立即刷新画面，不卡死在 0%）
     def step(percent, zh, en):
         from app.ui.i18n import L
         splash.set_progress(percent, L(zh, en))
 
     step(10, "正在启动...", "Starting...")
 
-    # ③ 应用图标
-    step(25, "加载资源...", "Loading resources...")
+    startup_state = {"win": None, "error": None}
 
-    # ④ 主题
-    from qfluentwidgets import Theme, setTheme, setThemeColor
-    from app.services.settings import settings
-    from app.ui.i18n import L, current_lang
-    step(45, "加载主题...", "Loading theme...")
-    setTheme(Theme.DARK if settings.theme == "dark" else Theme.LIGHT)
-    # Apply the accent after the theme: qfluentwidgets may rebuild its global
-    # stylesheet during setTheme and otherwise reset the saved accent color.
-    setThemeColor(settings.theme_color or "#0078D4")
-    # qfluentwidgets 的 pip 版本使用 Qt Translator，而不是旧版的
-    # setLanguage/Language API。安装对应翻译器后，导航按钮、菜单等
-    # 组件自带文案才能真正跟随 FlowBench 的语言设置。
-    from qfluentwidgets import FluentTranslator
-    fluent_locale = QLocale("en_US" if current_lang() == "en-US" else "zh_CN")
-    fluent_translator = FluentTranslator(fluent_locale, app)
-    app.installTranslator(fluent_translator)
-    # 显式保留引用，避免翻译器被垃圾回收。
-    app._fluent_translator = fluent_translator
+    def _stage_theme():
+        step(25, "加载主题与样式...", "Loading theme & styles...")
+        from qfluentwidgets import Theme, setTheme, setThemeColor, FluentTranslator
+        from app.services.settings import settings
+        from app.ui.i18n import current_lang
+        setTheme(Theme.DARK if settings.theme == "dark" else Theme.LIGHT)
+        # Apply the accent after the theme: qfluentwidgets may rebuild its global
+        # stylesheet during setTheme and otherwise reset the saved accent color.
+        setThemeColor(settings.theme_color or "#0078D4")
+        # qfluentwidgets 的 pip 版本使用 Qt Translator，而不是旧版的
+        # setLanguage/Language API。安装对应翻译器后，导航按钮、菜单等
+        # 组件自带文案才能真正跟随 FlowBench 的语言设置。
+        fluent_locale = QLocale("en_US" if current_lang() == "en-US" else "zh_CN")
+        fluent_translator = FluentTranslator(fluent_locale, app)
+        app.installTranslator(fluent_translator)
+        # 显式保留引用，避免翻译器被垃圾回收。
+        app._fluent_translator = fluent_translator
 
-    # ⑤ 创建主窗口
-    from app.ui.main_window import MainWindow
-    step(65, "初始化界面...", "Initializing interface...")
-    win = MainWindow()
+    def _stage_import_window():
+        step(40, "加载界面模块...", "Loading interface modules...")
+        from app.ui.main_window import MainWindow
+        startup_state["MainWindow"] = MainWindow
 
-    step(80, "配置服务...", "Configuring services...")
-    local_server.set_main_window(win)
-    if not local_server.isListening():
-        from app.services.logger import log
-        log.warning(L(f"单实例服务器启动失败: {local_server.errorString()}",
-                      f"Single-instance server failed to start: {local_server.errorString()}"))
+    def _stage_build_window():
+        MainWindow = startup_state["MainWindow"]
+        win = MainWindow(on_progress=step)
+        startup_state["win"] = win
 
-    # ⑦ 命令行指定起始页
-    step(90, "即将就绪...", "Almost ready...")
-    if "--page" in sys.argv:
-        page = sys.argv[sys.argv.index("--page") + 1].lower() if len(sys.argv) > sys.argv.index("--page") + 1 else ""
-        target = {"monitor": win.monitor, "stress": win.stress,
-                  "collab": win.collab, "home": win.dashboard,
-                  "agent": win.agentView, "server": win.agentView}.get(page)
-        if target is not None:
-            win.switchTo(target)
-
-    # ⑧ 完成启动流程
-    step(100, "准备就绪", "Ready")
-
-    # 记录主窗口引用
-    splash.finish_with_window(win)
-
-    def complete_startup():
-        """完成启动：关闭 splash，显示主窗口。"""
-        # Show the main window before closing the only other top-level window.
-        # Otherwise Qt may emit lastWindowClosed and exit between these calls.
-        win.resize(win._default_size)
-        win.show()
-        # Do not raise/activate/process events synchronously here.  FluentWindow
-        # is backed by qframelesswindow on Windows; forcing another native event
-        # pass while its first show event is still being handled can crash the
-        # process before the splash has finished.  The normal window manager
-        # activation is sufficient once the splash closes.
-        splash.finish_splash()
-        app.setQuitOnLastWindowClosed(True)
-        local_server.set_ready()
-        # 多次延迟确保尺寸生效（应对 FluentWindow 初始化布局可能的 resize）
-        QTimer.singleShot(250, post_startup)
-
-    def post_startup():
-        """主窗口显示后的处理。"""
-        # 再次确保尺寸正确
-        # 免责声明（首次启动）
-        if not settings.disclaimer_accepted:
-            from app.ui.disclaimer import DisclaimerDialog
-            dlg = DisclaimerDialog(win)
-            if not dlg.exec():
-                from app.services.logger import log
-                log.info(L("用户未同意免责声明，程序退出。", "Disclaimer not accepted; exiting."))
-                app.quit()
-                return
-            settings.set("disclaimer_accepted", True)
+    def _stage_finish():
+        from app.services.settings import settings
+        from app.ui.i18n import L
+        win = startup_state["win"]
+        step(95, "配置服务...", "Configuring services...")
+        local_server.set_main_window(win)
+        if not local_server.isListening():
             from app.services.logger import log
-            log.info(L("用户已同意免责声明。", "Disclaimer accepted."))
+            log.warning(L(f"单实例服务器启动失败: {local_server.errorString()}",
+                          f"Single-instance server failed to start: {local_server.errorString()}"))
 
-    # 让进度条在 100% 停留一会儿再关闭 splash
-    QTimer.singleShot(350, complete_startup)
+        # 命令行指定起始页
+        if "--page" in sys.argv:
+            page = sys.argv[sys.argv.index("--page") + 1].lower() if len(sys.argv) > sys.argv.index("--page") + 1 else ""
+            target = {"monitor": win.monitor, "stress": win.stress,
+                      "collab": win.collab, "home": win.dashboard,
+                      "agent": win.agentView, "server": win.agentView,
+                      "mobile": win.mobileView}.get(page)
+            if target is not None:
+                win.switchTo(target)
 
-    # ⑨ 启动后台服务 after the native window has been shown. Starting the
-    # psutil worker while qframelesswindow is still handling the first paint
-    # made native startup crashes much more likely.
-    from app.services.monitor import monitor
-    from app.services.logger import log
+        step(100, "准备就绪", "Ready")
+        splash.finish_with_window(win)
 
-    def start_background_services():
-        monitor.start()
-        log.info(L("FlowBench 启动。", "FlowBench started."))
+        def post_startup():
+            """主窗口显示后的处理。"""
+            if not settings.disclaimer_accepted:
+                from app.ui.disclaimer import DisclaimerDialog
+                dlg = DisclaimerDialog(win)
+                if not dlg.exec():
+                    from app.services.logger import log
+                    log.info(L("用户未同意免责声明，程序退出。", "Disclaimer not accepted; exiting."))
+                    app.quit()
+                    return
+                settings.set("disclaimer_accepted", True)
+                from app.services.logger import log
+                log.info(L("用户已同意免责声明。", "Disclaimer accepted."))
 
-    # Let qframelesswindow finish its first native paint before starting the
-    # psutil worker.  This also keeps a slow machine from competing for CPU
-    # during the visible startup transition.
-    QTimer.singleShot(1800, start_background_services)
+        def complete_startup():
+            """完成启动：关闭 splash，显示主窗口。"""
+            # Show the main window before closing the only other top-level window.
+            # Otherwise Qt may emit lastWindowClosed and exit between these calls.
+            win.resize(win._default_size)
+            win.show()
+            # Do not raise/activate/process events synchronously here.  FluentWindow
+            # is backed by qframelesswindow on Windows; forcing another native event
+            # pass while its first show event is still being handled can crash the
+            # process before the splash has finished.  The normal window manager
+            # activation is sufficient once the splash closes.
+            splash.finish_splash()
+            app.setQuitOnLastWindowClosed(True)
+            local_server.set_ready()
+            QTimer.singleShot(250, post_startup)
 
-    # 启动 3 秒后静默检查更新
-    def _auto_update_check():
+        def start_background_services():
+            from app.services.monitor import monitor
+            from app.services.logger import log
+            monitor.start()
+            if hasattr(win, "start_embedded_mcp_if_enabled"):
+                win.start_embedded_mcp_if_enabled()
+            if hasattr(win, "start_mobile_companion_if_enabled"):
+                win.start_mobile_companion_if_enabled()
+            log.info(L("FlowBench 启动。", "FlowBench started."))
+
+        def _auto_update_check():
+            try:
+                from app.services.updater import check_for_updates
+                check_for_updates(parent=win, manual=False)
+            except Exception:
+                pass
+
+        # 短暂停留在 100% 后平滑切换到主窗口
+        QTimer.singleShot(120, complete_startup)
+        # Let qframelesswindow finish its first native paint before starting the
+        # psutil worker and companion server.
+        QTimer.singleShot(1200, start_background_services)
+        QTimer.singleShot(5000, _auto_update_check)
+
+    # 在事件循环内分阶段推进初始化，保持启动画面流光与进度条流畅响应，
+    # 避免同步阻塞主线程导致启动画面冻结或出现“未响应”。
+    stages = [_stage_theme, _stage_import_window, _stage_build_window, _stage_finish]
+
+    def _run_stage(index: int):
+        if index >= len(stages):
+            return
         try:
-            from app.services.updater import check_for_updates
-            check_for_updates(parent=win, manual=False)
-        except Exception:
-            pass
+            stages[index]()
+        except Exception as exc:
+            startup_state["error"] = exc
+            splash.finish_splash()
+            app.exit(1)
+            return
+        if index + 1 < len(stages):
+            QTimer.singleShot(0, lambda: _run_stage(index + 1))
 
-    QTimer.singleShot(5000, _auto_update_check)
+    QTimer.singleShot(0, lambda: _run_stage(0))
 
     code = app.exec()
-    monitor.stop()
+    win = startup_state["win"]
+    if win is not None:
+        if hasattr(win, "stop_embedded_mcp"):
+            win.stop_embedded_mcp()
+        if hasattr(win, "stop_mobile_companion"):
+            win.stop_mobile_companion()
+    if "app.services.monitor" in sys.modules:
+        sys.modules["app.services.monitor"].monitor.stop()
     local_server.close()
     instance_lock.unlock()
+    if startup_state["error"] is not None:
+        raise startup_state["error"]
     return code
 
 

@@ -85,7 +85,13 @@ class ProcReader:
         try:
             counts = {}
             for name in ("net/sockstat", "net/sockstat6"):
-                for line in self._read(name).splitlines():
+                try:
+                    raw = self._read(name)
+                except OSError:
+                    if name == "net/sockstat6":
+                        continue
+                    raise
+                for line in raw.splitlines():
                     label, _sep, rest = line.partition(":")
                     words = rest.split()
                     counts[label.strip()] = dict(zip(words[::2], words[1::2]))
@@ -170,6 +176,7 @@ class SystemSampler:
         self._net = None          # (monotonic time, bytes received, bytes sent)
         self._error = ""
         self._lock = threading.Lock()
+        self._sample_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
 
@@ -186,37 +193,38 @@ class SystemSampler:
         """Take one sample. The first call only sets the baseline and returns None."""
         if self.reader is None:
             return None
-        try:
-            cpu = self.reader.cpu_percent()
-            used, total = self.reader.memory()
-            rx, tx = self.reader.net_bytes()
-            tcp = int(self.reader.tcp_connections())
-            processes = int(self.reader.process_count())
-        except Exception as exc:
+        with self._sample_lock:
+            try:
+                cpu = self.reader.cpu_percent()
+                used, total = self.reader.memory()
+                rx, tx = self.reader.net_bytes()
+                tcp = int(self.reader.tcp_connections())
+                processes = int(self.reader.process_count())
+            except Exception as exc:
+                with self._lock:
+                    self._error = f"{type(exc).__name__}: {exc}"[:200]
+                return None
+            now = self._monotonic()
+            previous, self._net = self._net, (now, rx, tx)
+            if previous is None or cpu is None or now <= previous[0]:
+                return None
+            elapsed = now - previous[0]
+            sample = {
+                "ts": round(float(self._clock()), 3),
+                "cpu": round(float(cpu), 1),
+                "mem_percent": round(100.0 * used / total, 1) if total else 0.0,
+                "mem_used_gb": round(used / 1024 ** 3, 3),
+                "mem_total_gb": round(total / 1024 ** 3, 3),
+                # A counter that went backwards (an interface went away) counts as no traffic.
+                "down_kbs": round(max(0, rx - previous[1]) / elapsed / 1024, 2),
+                "up_kbs": round(max(0, tx - previous[2]) / elapsed / 1024, 2),
+                "tcp_conns": tcp,
+                "proc_count": processes,
+            }
             with self._lock:
-                self._error = f"{type(exc).__name__}: {exc}"[:200]
-            return None
-        now = self._monotonic()
-        previous, self._net = self._net, (now, rx, tx)
-        if previous is None or cpu is None or now <= previous[0]:
-            return None
-        elapsed = now - previous[0]
-        sample = {
-            "ts": round(float(self._clock()), 3),
-            "cpu": round(float(cpu), 1),
-            "mem_percent": round(100.0 * used / total, 1) if total else 0.0,
-            "mem_used_gb": round(used / 1024 ** 3, 3),
-            "mem_total_gb": round(total / 1024 ** 3, 3),
-            # A counter that went backwards (an interface went away) counts as no traffic.
-            "down_kbs": round(max(0, rx - previous[1]) / elapsed / 1024, 2),
-            "up_kbs": round(max(0, tx - previous[2]) / elapsed / 1024, 2),
-            "tcp_conns": tcp,
-            "proc_count": processes,
-        }
-        with self._lock:
-            self._samples.append(sample)
-            self._error = ""
-        return sample
+                self._samples.append(sample)
+                self._error = ""
+            return sample
 
     def snapshot(self) -> dict:
         """What the heartbeat carries."""

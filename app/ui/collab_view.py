@@ -224,7 +224,7 @@ class CollabView(ScrollArea):
         collab_server.log_msg.connect(self._server_log)
         collab_server.nodes_changed.connect(self._update_node_stats)
         collab_server.relay_status_changed.connect(self._on_relay_status)
-        collab_client.status_msg.connect(lambda m: self._client_log(m))
+        collab_client.status_msg.connect(self._client_log)
         collab_client.start_requested.connect(self._on_remote_start)
         collab_client.stop_requested.connect(self._on_remote_stop)
         engine.snapshot.connect(self._on_local_snapshot)
@@ -232,6 +232,7 @@ class CollabView(ScrollArea):
         engine.started.connect(self._on_remote_engine_started)
         self._waiting_remote = False
         self._startup_busy = False   # 远程启动时的等待遮罩标记
+        self._startup_busy_serial = 0
         self._remote_start_config = None  # 延迟启动时暂存配置
 
         # 定时器：主控端定时聚合节点统计；节点端定时上报本地统计
@@ -274,7 +275,7 @@ class CollabView(ScrollArea):
         if is_relay:
             self.relayHint.setText(L(
                 f"中继模式：通过 {relay_desc} 中转，支持外网节点加入，无需部署服务器、无需公网 IP。",
-                f"Relay mode: routed via public MQTT broker, WAN nodes supported, no server setup needed."))
+                f"Relay mode: routed via {relay_desc}, WAN nodes supported, no server setup needed."))
             self.addrLabel.hide()
             self.copyLanBtn.hide()
             self.adminBtn.hide()
@@ -294,7 +295,7 @@ class CollabView(ScrollArea):
         if is_relay:
             self.nodeRelayHint.setText(L(
                 f"中继模式：自动通过 {relay_desc} 连接主控，只需输入邀请码，无需填写主控地址。",
-                f"Relay mode: auto-connect via public MQTT broker, only the invite code is needed."))
+                f"Relay mode: auto-connect via {relay_desc}, only the invite code is needed."))
             self.hostLabel.hide()
             self.hostEdit.hide()
         else:
@@ -338,6 +339,11 @@ class CollabView(ScrollArea):
                 QTimer.singleShot(8000, lambda: self._relay_busy_timeout(token))
         code = collab_server.generate_invite(self.maxNodesSpin.value(), use_relay=use_relay)
         if not code:
+            if getattr(self, "_relay_busy", False):
+                self._relay_busy = False
+                win = self.window()
+                if hasattr(win, "hide_busy"):
+                    win.hide_busy()
             self._last_code = ""
             self.inviteBtn.hide()
             self.inviteValidHint.hide()
@@ -453,7 +459,7 @@ class CollabView(ScrollArea):
         import os
         import sys
         try:
-            params = f'"{os.path.abspath(sys.argv[0])}"'
+            params = "" if getattr(sys, "frozen", False) else f'"{os.path.abspath(sys.argv[0])}"'
             ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
             if ret > 32:
                 log.info(L("请求管理员权限重启以放行防火墙。", "Requesting admin restart to open firewall."))
@@ -499,7 +505,8 @@ class CollabView(ScrollArea):
                 parent=self.window())
             return
         stress = self.window().stress
-        target_raw = stress.targetEdit.toPlainText().strip().splitlines()[0].strip()
+        target_lines = [ln.strip() for ln in stress.targetEdit.toPlainText().splitlines() if ln.strip()]
+        target_raw = target_lines[0] if target_lines else ""
         host = normalize_host(target_raw)
         if not host:
             InfoBar.warning(L("参数错误", "Invalid input"),
@@ -535,6 +542,8 @@ class CollabView(ScrollArea):
                              f"{n} node(s) online (~{rate * n} QPS combined against the same target).\n"
                              f"Confirm again that the target is authorized and can handle this rate."),
                            self.window())
+            w.yesButton.setText(L("确定", "OK"))
+            w.cancelButton.setText(L("取消", "Cancel"))
             if not w.exec():
                 InfoBar.warning(L("已取消", "Cancelled"),
                                 L("高速率未确认，广播已取消", "High rate not confirmed; broadcast cancelled"),
@@ -685,11 +694,15 @@ class CollabView(ScrollArea):
         stress.durSpin.setValue(unit_val)
         # 请求头：仅 HTTP/HTTPS 时回显到节点压测页
         headers = config.get("headers")
-        if isinstance(headers, dict) and headers and proto in ("HTTP", "HTTPS"):
-            stress.headersEdit.setPlainText(json.dumps(headers, ensure_ascii=False, indent=2))
+        if proto in ("HTTP", "HTTPS"):
+            if isinstance(headers, dict) and headers:
+                stress.headersEdit.setPlainText(json.dumps(headers, ensure_ascii=False, indent=2))
+            else:
+                stress.headersEdit.setPlainText("")
 
         # 立即显示等待遮罩，给用户明确反馈
         total_threads = threads
+        self._startup_busy_serial += 1
         win = self.window()
         if hasattr(win, "show_busy"):
             self._startup_busy = True
@@ -773,18 +786,21 @@ class CollabView(ScrollArea):
             QTimer.singleShot(300, self._do_remote_start)
             return
         self._remote_start_config = None
+        serial = self._startup_busy_serial
         if not engine.start([config]):
-            self._hide_startup_busy()
+            self._hide_startup_busy(serial)
             reason = L("压测引擎拒绝了远程启动请求", "The stress engine rejected the remote start request")
             self._client_log(reason)
             InfoBar.warning(L("启动失败", "Start failed"), reason,
                             parent=self.window())
             return
-        # 安全超时：5秒后强制隐藏
-        QTimer.singleShot(5000, self._hide_startup_busy)
+        # 安全超时：5秒后强制隐藏（按 serial 避免误关后续远程启动遮罩）
+        QTimer.singleShot(5000, lambda s=serial: self._hide_startup_busy(s))
 
-    def _hide_startup_busy(self):
+    def _hide_startup_busy(self, serial=None):
         """隐藏远程启动等待遮罩（确保只隐藏一次）。"""
+        if serial is not None and serial != self._startup_busy_serial:
+            return
         if self._startup_busy:
             self._startup_busy = False
             win = self.window()

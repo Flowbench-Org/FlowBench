@@ -111,6 +111,7 @@ class NavTipBubble(QWidget):
         painter.drawPath(path)
         painter.setPen(ink)
         painter.drawText(self._body_rect(), Qt.AlignCenter, self._text)
+        painter.end()
 
 
 class NavBubbles(QObject):
@@ -129,11 +130,26 @@ class NavBubbles(QObject):
         # Expanding without animation emits no displayModeChanged, but the
         # panel always changes width.
         panel.installEventFilter(self)
-        panel.destroyed.connect(self.bubble.deleteLater)
+        panel.destroyed.connect(self._on_panel_destroyed)
         app = QApplication.instance()
         if app is not None:
-            app.applicationStateChanged.connect(
-                lambda state: state == Qt.ApplicationActive or self.hide())
+            app.applicationStateChanged.connect(self._on_app_state_changed)
+
+    def _on_app_state_changed(self, state):
+        if state != Qt.ApplicationActive:
+            self.hide()
+
+    def _on_panel_destroyed(self, *_):
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.applicationStateChanged.disconnect(self._on_app_state_changed)
+            except (RuntimeError, TypeError):
+                pass
+        try:
+            self.bubble.deleteLater()
+        except RuntimeError:
+            pass
 
     def attach(self, widget: Optional[QWidget], text: Optional[Callable[[], str]] = None):
         """Give ``widget`` a bubble. ``text`` defaults to the item's own label."""

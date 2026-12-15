@@ -29,7 +29,8 @@ FlowBench is a Windows desktop application for network stress testing and perfor
 | 🤝 **Collaborative Test** | Host / node modes, one-click invite code copy, IPv4+IPv6 dual-stack listening, UPnP automatic port mapping (Internet collaboration supported) |
 | 🧩 **Plugin System** | Full plugin platform: local plugin management (enable/disable/reload), **built-in plugin marketplace**, one-click install & update, custom icons, and **one-click publish/unpublish to GitHub** — no manual token required |
 | 📈 **Monitoring** | Real-time CPU / memory / network speed curves for this PC or any server agent (switch under **Source**), smooth animated wheel zoom on the time axis, drag to pan when zoomed, double-click to resume live scrolling |
-| ⚙️ **Settings** | Dark / light theme, Chinese-English language selection (restart to fully apply), load-engine selection, default parameters, audit log export |
+| 🤖 **MCP Server** | Built-in Model Context Protocol server (`stdio` + Streamable `HTTP`) exposing all FlowBench capabilities (stress test, monitoring, collab, server agents, plugins, marketplace, settings, audit logs, GUI control) to AI agents — see [`MCP.md`](MCP.md) |
+| ⚙️ **Settings** | Dark / light theme, Chinese-English language selection (restart to fully apply), load-engine selection, default parameters, MCP server controls, audit log export |
 
 ### Native Rust Engine
 
@@ -94,7 +95,7 @@ One step (stops at the first failure and prints the installer path):
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build_installer.ps1
-# Output: installer/FlowBench-Setup-1.2.18.exe
+# Output: installer/FlowBench-Setup-1.2.20.exe
 ```
 
 Python, the packages in `requirements.txt` and PyInstaller build the application and its own
@@ -113,7 +114,7 @@ powershell -File build_all.ps1
 python -m PyInstaller --clean --noconfirm Uninstall.spec
 python tools/make_payload.py
 python -m PyInstaller --clean --noconfirm Setup.spec
-# Output: dist/FlowBench-Setup-1.2.18.exe
+# Output: dist/FlowBench-Setup-1.2.20.exe
 ```
 
 To publish, upload `FlowBench-Setup-<version>.exe` to the GitHub release under exactly that
@@ -153,7 +154,8 @@ FlowBench 是一款 Windows 桌面端的网络压力测试与性能监控工具�
 | 🤝 **协同测试** | 主控邀请 / 节点加入模式，邀请码一键复制，IPv4+IPv6 双栈监听，UPnP 自动端口映射（支持外网协同） |
 | 🧩 **插件系统** | 完整插件平台：本地插件管理（启用/禁用/重载）、**内置插件市场**、一键安装与更新、自定义图标、**一键发布/下架到 GitHub** —— 无需手动生成令牌 |
 | 📈 **性能监控** | 本机或任一服务器节点的 CPU / 内存 / 网速实时曲线（在“监控对象”里切换），鼠标滚轮带动画平滑缩放时间段，放大后可左右拖动，双击恢复实时滚动 |
-| ⚙️ **设置** | 深色 / 浅色主题，中英双语选择（重启后完整生效），压测引擎选择，默认参数配置，审计日志导出 |
+| 🤖 **MCP 服务** | 内置 Model Context Protocol 服务器（支持 `stdio` 与 Streamable `HTTP`），可让 Claude、Cursor、Antigravity 等 AI Agent 安全调用 FlowBench 全部功能 —— 详见 [`MCP.md`](MCP.md) |
+| ⚙️ **设置** | 深色 / 浅色主题，中英双语选择（重启后完整生效），压测引擎选择，默认参数配置，内置 MCP 服务器开关与配置一键复制，审计日志导出 |
 
 ### Rust 原生引擎
 
@@ -215,7 +217,7 @@ python main.py
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build_installer.ps1
-# 产物位于 installer/FlowBench-Setup-1.2.18.exe
+# 产物位于 installer/FlowBench-Setup-1.2.20.exe
 ```
 
 Python、`requirements.txt` 中的依赖和 PyInstaller 即可构建应用与自带安装程序
@@ -234,7 +236,7 @@ powershell -File build_all.ps1
 python -m PyInstaller --clean --noconfirm Uninstall.spec
 python tools/make_payload.py
 python -m PyInstaller --clean --noconfirm Setup.spec
-# 产物位于 dist/FlowBench-Setup-1.2.18.exe
+# 产物位于 dist/FlowBench-Setup-1.2.20.exe
 ```
 
 发布时把 `FlowBench-Setup-<版本号>.exe` 原名上传到 GitHub Release，软件内更新按这个文件名查找。

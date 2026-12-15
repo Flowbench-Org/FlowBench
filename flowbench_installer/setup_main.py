@@ -41,9 +41,10 @@ def main(argv=None) -> int:
     base = bundle_dir()
     payload_dir = Path(args.payload_dir) if args.payload_dir else base / "payload"
 
+    from PySide6.QtCore import QLocale
     from PySide6.QtWidgets import QApplication, QMessageBox
     from PySide6.QtGui import QColor
-    from qfluentwidgets import Theme, setTheme, setThemeColor
+    from qfluentwidgets import FluentTranslator, Theme, setTheme, setThemeColor
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("FlowBench Setup")
@@ -59,19 +60,23 @@ def main(argv=None) -> int:
 
     lang = args.lang or prefs["lang"]
     chinese = None if lang is None else lang == "zh"
+    initial_zh = winplat.system_prefers_chinese() if chinese is None else chinese
     try:
         info = core.read_payload_info(payload_dir / core.PAYLOAD_INFO_NAME)
         if not (payload_dir / core.PAYLOAD_NAME).is_file():
             raise core.InstallError("The installer is missing its payload.",
                                     "安装程序缺少安装数据。")
     except (OSError, ValueError, core.InstallError) as exc:
-        zh = winplat.system_prefers_chinese() if chinese is None else chinese
+        zh = initial_zh
+        translator = FluentTranslator(QLocale("zh_CN" if zh else "en_US"))
+        app.installTranslator(translator)
         if isinstance(exc, core.InstallError):
             text = exc.text(zh)
         else:
             text = (f"安装程序的数据缺失或已损坏，请重新下载安装程序。\n\n{exc}" if zh else
                     f"The installer's data is missing or damaged. Download the installer again.\n\n{exc}")
         QMessageBox.critical(None, "FlowBench 安装程序" if zh else "FlowBench Setup", text)
+        app.removeTranslator(translator)
         return 1
 
     from flowbench_installer.gui import SetupWindow
