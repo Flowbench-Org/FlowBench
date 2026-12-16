@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.20] - 2026-12-15
+
+### Added
+
+- **Built-in MCP Server (`app/mcp/`, `mcp_server.py`, `MCP.md`)**: Zero-dependency Model Context Protocol server (JSON-RPC 2.0, compatible with MCP `2024-11-05`, `2025-03-26`, and `2025-06-18`) supporting both `stdio` (`python mcp_server.py`, `FlowBench.exe --mcp`, `FlowBench-MCP.exe`) and Streamable `HTTP` (built into **Settings → MCP Server** with optional Bearer token authentication, or standalone CLI). Exposes stress testing, monitoring, collaborative testing, server agents, plugins, marketplace, settings, audit logs, and GUI control while enforcing disclaimer acceptance, target authorization, high-rate (> 500 QPS) confirmation, and audit logging.
+- **Mobile Companion (`app/services/mobile_companion.py`, `app/services/qrcode_gen.py`, `app/ui/mobile_view.py`)**: Added the Mobile Companion service and sidebar page to pair with **FlowBench Android** over LAN or virtual LAN (Tailscale / ZeroTier / WireGuard) using offline QR codes or manual pairing codes, with per-device Bearer tokens, view-only mode control, and an explicit desktop gate for remote PC shutdown.
+- **Pause & Resume Support (`engine/src/main.rs`, `agent/`, `app/services/stress.py`)**: Added `Pause` and `Resume` commands to the native Rust load engine (with `PauseClock` tracking active elapsed duration and reporting `paused`, `elapsed`, `duration`, and `capabilities` in protocol snapshots), agent bridge, workers, and stress/agent views; rebuilt the prebuilt Linux x86-64 native engine binary (`engine/prebuilt/linux-x86_64/flowbench-engine`).
+- **Chart Hover & Theme-Adaptive Colors (`app/ui/charts.py`)**: Added interactive hover value tooltips with a highlighted sample point and vertical reference line on `HoverChart`, along with WCAG-AA light/dark adaptive chart colors.
+
+### Changed
+
+- Extracted `APP_VERSION = "1.2.20"` into `app/services/version.py` for dependency-free splash startup and refined the splash screen, settings, marketplace, navigation, and installer UI (`flowbench_installer/`).
+- Updated `marketplace/japanese.py` and `marketplace/zh_tw.py` translations and added test coverage in `tests/test_mcp.py`, `tests/test_mobile_companion.py`, `tests/test_agent_limits.py`, `tests/test_ui_modes.py`, and `tests/test_ui_polish.py`.
+
 ## [1.2.18] - 2026-11-16
 
 ### Added
