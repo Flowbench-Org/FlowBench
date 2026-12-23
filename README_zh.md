@@ -105,7 +105,7 @@ python main.py
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build_installer.ps1
-# 产物位于 installer/FlowBench-Setup-1.2.20.exe
+# 产物位于 installer/FlowBench-Setup-1.2.21.exe
 ```
 
 Python、`requirements.txt` 中的依赖和 PyInstaller 即可构建应用与自带安装程序
@@ -124,7 +124,7 @@ powershell -File build_all.ps1
 python -m PyInstaller --clean --noconfirm Uninstall.spec
 python tools/make_payload.py
 python -m PyInstaller --clean --noconfirm Setup.spec
-# 产物位于 dist/FlowBench-Setup-1.2.20.exe
+# 产物位于 dist/FlowBench-Setup-1.2.21.exe
 ```
 
 发布时把 `FlowBench-Setup-<版本号>.exe` 原名上传到 GitHub Release，软件内更新按这个文件名查找。

@@ -12,7 +12,7 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, ColorDialog, ComboBox, Info
 
 from app.services.logger import log
 from app.services.settings import settings
-from app.services.updater import APP_VERSION
+from app.services.updater import APP_VERSION, format_version_tag, version_badge_stylesheet
 from app.ui.disclaimer import DisclaimerDialog
 from app.ui.i18n import L
 
@@ -530,7 +530,21 @@ class SettingsView(ScrollArea):
         bl = QVBoxLayout(about)
         bl.setContentsMargins(20, 16, 20, 16)
         bl.addWidget(StrongBodyLabel(L("关于", "About"), about))
-        bl.addWidget(BodyLabel(f"FlowBench v{APP_VERSION}", about))
+        ver_row = QHBoxLayout()
+        ver_row.setContentsMargins(0, 0, 0, 0)
+        ver_row.setSpacing(8)
+        ver_row.addWidget(BodyLabel(f"FlowBench v{APP_VERSION}", about))
+        self._available_update = None
+        self.newVersionBadge = QPushButton(about)
+        self.newVersionBadge.setObjectName("settingsNewVersionBadge")
+        self.newVersionBadge.setCursor(QCursor(Qt.PointingHandCursor))
+        self.newVersionBadge.setStyleSheet(version_badge_stylesheet(isDarkTheme(), clickable=True))
+        self.newVersionBadge.clicked.connect(self._open_available_update)
+        self.newVersionBadge.hide()
+        ver_row.addWidget(self.newVersionBadge)
+        ver_row.addStretch(1)
+        bl.addLayout(ver_row)
+        qconfig.themeChanged.connect(self._refresh_update_badge_style)
         bl.addWidget(CaptionLabel(L("仅用于合法授权的性能测试。", "For legally authorized testing only."), about))
         brow = QHBoxLayout()
         self.disclaimerBtn = PushButton(L("查看免责声明", "View Disclaimer"), about)
@@ -600,6 +614,34 @@ class SettingsView(ScrollArea):
         root.addWidget(self.authorCard)
 
         root.addStretch(1)
+
+    def _refresh_update_badge_style(self, *_args):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.newVersionBadge):
+            return
+        self.newVersionBadge.setStyleSheet(
+            version_badge_stylesheet(isDarkTheme(), clickable=True)
+        )
+
+    def set_available_update(self, info: dict):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.newVersionBadge):
+            return
+        tag = format_version_tag(str((info or {}).get("tag") or ""))
+        if not tag or not (info or {}).get("newer"):
+            self._available_update = None
+            self.newVersionBadge.hide()
+            return
+        self._available_update = dict(info)
+        self.newVersionBadge.setText(L(f"新版本 {tag}", f"New {tag}"))
+        self._refresh_update_badge_style()
+        self.newVersionBadge.show()
+
+    def _open_available_update(self):
+        info = self._available_update
+        if not info:
+            self._check_update()
+            return
+        from app.services.updater import _show_update_dialog
+        _show_update_dialog(self.window(), info.get("tag", ""), info.get("url", ""), L, info)
 
     def _check_update(self):
         self.updateBtn.setEnabled(False)

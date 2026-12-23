@@ -120,7 +120,7 @@ def read_app_version() -> str:
                 return m.group(1)
         except Exception:
             continue
-    return "1.2.20"
+    return "1.2.21"
 
 
 APP_VERSION = read_app_version()

@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.21] - 2026-12-21
+
+### Added
+
+- **Markdown Release Notes in Update Dialog (`app/ui/markdown_render.py`, `app/services/updater.py`)**: Added a zero-dependency GitHub Flavored Markdown renderer for the in-app update dialog (`fetch_latest_release` now extracts release `body` notes), rendering headings, bold/italic/strikethrough, inline code, fenced code blocks, nested lists, task lists, blockquotes, dividers, tables, and safe clickable links with compact typography and automatic Light/Dark Fluent styling.
+- **Blue Rounded-Outline New Version Badge (`app/services/updater.py`, `app/ui/settings_view.py`)**: Highlighted the target version inside a blue pill outline (`vCurrent → [vNew]`) in the update dialog, and added a clickable blue `New vX.Y.Z` badge beside the current version in **Settings → About** once an update is detected.
+
+### Changed
+
+- Updated `marketplace/japanese.py` translations for the new update-dialog labels and added unit/widget test coverage in `tests/test_updater_markdown.py`.
+
 ## [1.2.20] - 2026-12-15
 
 ### Added

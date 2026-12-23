@@ -551,20 +551,114 @@ class DesktopCompanionBridge:
 
             # Collab status
             cv = win.collab
-            host_active = bool(getattr(collab_server, "_running", False) or getattr(collab_server, "_relay_running", False))
+            host_code = str(getattr(collab_server, "_code", "") or "")
+            host_active = bool(getattr(collab_server, "active", False) or host_code)
             node_active = bool(getattr(collab_client, "connected", False))
             role = "host" if host_active else ("node" if node_active else "idle")
-            node_states = dict(getattr(cv, "_node_states", {}) or {})
+            if host_active:
+                collab_mode = "relay" if bool(getattr(collab_server, "relay_mode", False)) else "direct"
+            elif node_active:
+                collab_mode = "relay" if bool(getattr(collab_client, "_relay_mode", False)) else "direct"
+            else:
+                collab_mode = "relay" if cv._is_relay_mode() else "direct"
+
+            invite_code = host_code if host_active else (
+                str(getattr(collab_client, "_relay_code", "") or "") if node_active else ""
+            )
+            invite_remaining = int(collab_server.invite_remaining_seconds()) if host_active else -1
+            max_nodes = int(getattr(collab_server, "_max_nodes", 0) or (
+                cv.maxNodesSpin.value() if hasattr(cv, "maxNodesSpin") else 0
+            ))
+            relay_connected = (
+                bool(getattr(collab_server, "_relay_connected", False)) if host_active
+                else (bool(getattr(collab_client, "_relay_connected", False)) if node_active else False)
+            )
+            lan_address = str(getattr(cv, "_lan_addr", "") or "") if (host_active and collab_mode == "direct") else ""
+            relay_addr = str(collab_server.relay_addr_display() or "") if collab_mode == "relay" else ""
+            local_node_name = ""
+            if node_active:
+                local_node_name = str(
+                    getattr(collab_client, "_relay_name", "")
+                    or (cv.nameEdit.text().strip() if hasattr(cv, "nameEdit") else "")
+                    or socket.gethostname()
+                )
+
+            collab_nodes: List[Dict[str, Any]] = []
+            c_total = 0
+            c_success = 0
+            c_fail = 0
+            c_qps = 0.0
+            c_tx = 0
+            if host_active:
+                for n_name, n_stats in (collab_server.get_nodes() or []):
+                    if isinstance(n_stats, dict) and n_stats:
+                        n_total = int(n_stats.get("total", 0) or 0)
+                        n_ok = int(n_stats.get("success", 0) or 0)
+                        n_fail = int(n_stats.get("fail", 0) or 0)
+                        n_qps = float(n_stats.get("qps", 0.0) or 0.0)
+                        n_tx = int(n_stats.get("tx", n_stats.get("bytes_tx", 0)) or 0)
+                        n_state = str(n_stats.get("state") or "running")
+                        c_total += n_total
+                        c_success += n_ok
+                        c_fail += n_fail
+                        c_qps += n_qps
+                        c_tx += n_tx
+                        collab_nodes.append({
+                            "name": str(n_name),
+                            "state": n_state,
+                            "total": n_total,
+                            "success": n_ok,
+                            "fail": n_fail,
+                            "qps": round(n_qps, 2),
+                            "bytes_tx": n_tx,
+                        })
+                    else:
+                        collab_nodes.append({
+                            "name": str(n_name),
+                            "state": "waiting",
+                            "total": 0,
+                            "success": 0,
+                            "fail": 0,
+                            "qps": 0.0,
+                            "bytes_tx": 0,
+                        })
+            elif node_active:
+                ls = dict(getattr(cv, "_local_stats", {}) or {})
+                c_total = int(ls.get("total", 0) or 0)
+                c_success = int(ls.get("success", 0) or 0)
+                c_fail = int(ls.get("fail", 0) or 0)
+                c_qps = float(ls.get("qps", 0.0) or 0.0)
+                c_tx = int(ls.get("tx", ls.get("bytes_tx", 0)) or 0)
+                collab_nodes.append({
+                    "name": local_node_name or socket.gethostname(),
+                    "state": str(ls.get("state") or "idle"),
+                    "total": c_total,
+                    "success": c_success,
+                    "fail": c_fail,
+                    "qps": round(c_qps, 2),
+                    "bytes_tx": c_tx,
+                })
+
+            collab_logs = [str(line) for line in list(getattr(cv, "_log_lines", []) or [])[-30:]]
             collab_info = {
                 "role": role,
                 "active": host_active or node_active,
-                "mode": "relay" if cv._is_relay_mode() else "direct",
-                "invite_code": str(getattr(collab_server, "invite_code", "") or "") if host_active else "",
-                "node_count": len(node_states),
-                "total": sum(int(s.get("total", 0) or 0) for s in node_states.values()),
-                "success": sum(int(s.get("success", 0) or 0) for s in node_states.values()),
-                "qps": round(sum(float(s.get("qps", 0.0) or 0.0) for s in node_states.values()), 2),
-                "bytes_tx": sum(int(s.get("tx", 0) or 0) for s in node_states.values()),
+                "mode": collab_mode,
+                "invite_code": invite_code,
+                "invite_remaining_seconds": invite_remaining,
+                "max_nodes": max_nodes,
+                "relay_connected": relay_connected,
+                "relay_addr": relay_addr,
+                "lan_address": lan_address,
+                "node_name": local_node_name,
+                "node_count": len(collab_nodes),
+                "total": c_total,
+                "success": c_success,
+                "fail": c_fail,
+                "qps": round(c_qps, 2),
+                "bytes_tx": c_tx,
+                "nodes": collab_nodes,
+                "logs": collab_logs,
             }
 
             return {
@@ -949,17 +1043,211 @@ class DesktopCompanionBridge:
         log.info(f"[Mobile] Sent {cmd_type} to server agents: {ids}")
         return {"ok": True, "command": cmd_type, "results": results}
 
+    def host_collab(self, mode: str = "relay", max_nodes: int = 8) -> Dict[str, Any]:
+        use_relay = str(mode or "relay").strip().lower() != "direct"
+        limit = max(1, min(64, int(max_nodes or 8)))
+
+        def _host():
+            from app.services.collab import PORT, collab_server
+            from app.ui.i18n import L
+
+            cv = self._win.collab
+            cv.maxNodesSpin.setValue(limit)
+            target_idx = 0 if use_relay else 1
+            if cv.connCombo.currentIndex() != target_idx:
+                prev_code = getattr(cv, "_last_code", "")
+                cv._last_code = ""
+                cv.connCombo.setCurrentIndex(target_idx)
+                cv._last_code = prev_code
+
+            code = collab_server.generate_invite(limit, use_relay=use_relay)
+            if not code:
+                cv._last_code = ""
+                cv.inviteBtn.hide()
+                cv.inviteValidHint.hide()
+                cv.pushStartBtn.setEnabled(False)
+                cv.pushStopBtn.setEnabled(False)
+                raise CompanionAPIError(
+                    500,
+                    "collab_host_failed",
+                    "Could not open collaboration host port; check whether it is already in use",
+                )
+
+            cv._last_code = code
+            cv._node_states = {}
+            cv.inviteBtn.setText(code)
+            cv.inviteBtn.show()
+            cv.inviteValidHint.show()
+            cv.pushStartBtn.setEnabled(True)
+            cv.pushStopBtn.setEnabled(True)
+
+            lan_addr = ""
+            if use_relay:
+                cv._lan_addr = ""
+                cv.addrLabel.hide()
+                relay_addr = collab_server.relay_addr_display()
+                cv._server_log(L(
+                    f"已生成邀请码 {code}（中继模式，通过 {relay_addr} 中转）",
+                    f"Invite generated: {code} (relay via {relay_addr})",
+                ))
+                cv.copyLanBtn.hide()
+            else:
+                lan = cv._get_lan_ip_simple()
+                lan_addr = f"{lan}:{PORT}"
+                cv._lan_addr = lan_addr
+                cv._pub_addr = ""
+                cv.addrLabel.setText(L(
+                    f"局域网地址：{lan_addr}  ← 内网节点连这个",
+                    f"LAN address: {lan_addr}  ← for LAN nodes",
+                ))
+                cv.addrLabel.show()
+                cv.copyLanBtn.show()
+                cv._server_log(L("已生成邀请码（局域网直连模式）", "Invite generated (LAN direct mode)"))
+
+            log.info(f"[Mobile] Started collaborative host: mode={'relay' if use_relay else 'direct'} max_nodes={limit}")
+            return {
+                "ok": True,
+                "invite_code": code,
+                "mode": "relay" if use_relay else "direct",
+                "max_nodes": limit,
+                "lan_address": lan_addr,
+            }
+
+        return self.call_gui(_host)
+
+    def start_collab(self, confirm_high_rate: bool = False) -> Dict[str, Any]:
+        def _start():
+            from app.services.collab import collab_server
+            from app.ui.i18n import L
+
+            cv = self._win.collab
+            sv = self._win.stress
+            host_active = bool(getattr(collab_server, "active", False) or getattr(collab_server, "_code", None))
+            if not host_active:
+                raise CompanionAPIError(409, "collab_not_hosting", "This PC is not currently hosting a collaborative session")
+
+            nodes = collab_server.get_nodes() or []
+            if not nodes:
+                raise CompanionAPIError(
+                    400,
+                    "collab_no_nodes",
+                    "Wait for at least one node to join before broadcasting start",
+                )
+
+            raw_lines = [ln.strip() for ln in sv.targetEdit.toPlainText().splitlines() if ln.strip()]
+            if not raw_lines:
+                raise CompanionAPIError(400, "no_targets", "Configure at least one target on the desktop Stress Test page first")
+            first_raw = raw_lines[0]
+            host = normalize_host(first_raw)
+            if not host:
+                raise CompanionAPIError(400, "invalid_target", f"Invalid target on desktop form: {first_raw}")
+            if not is_authorized(host):
+                raise CompanionAPIError(
+                    403,
+                    "target_not_authorized",
+                    f"Authorize target on desktop first: {host}",
+                    extra={"unauthorized_targets": [host]},
+                )
+
+            proto = sv.protoCombo.currentText()
+            port = int(sv.portSpin.value())
+            threads = int(sv.threadSpin.value())
+            rate = int(sv.rateSpin.value())
+            dur = int(sv.get_duration_seconds())
+
+            if rate > HIGH_RATE and not confirm_high_rate:
+                raise CompanionAPIError(
+                    409,
+                    "high_rate_confirmation_required",
+                    f"Collab rate {rate} QPS per node ({rate * len(nodes)} QPS combined across {len(nodes)} node(s)) exceeds {HIGH_RATE} QPS; confirm before starting",
+                    extra={
+                        "rate": rate,
+                        "node_count": len(nodes),
+                        "combined_rate": rate * len(nodes),
+                        "targets": [host],
+                    },
+                )
+
+            headers_raw = sv.headersEdit.toPlainText().strip()
+            headers: Dict[str, Any] = {}
+            if headers_raw and proto in ("HTTP", "HTTPS"):
+                try:
+                    parsed = json.loads(headers_raw)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("headers must be a JSON object")
+                    headers = parsed
+                except Exception as exc:
+                    raise CompanionAPIError(400, "invalid_headers", f"Invalid desktop headers JSON: {exc}") from exc
+
+            config = {
+                "target": host,
+                "port": port,
+                "protocol": proto,
+                "url": build_http_url(first_raw, host, port, proto) if proto in ("HTTP", "HTTPS") else "",
+                "threads": threads,
+                "duration": dur,
+                "rate": rate,
+                "packet_size": int(settings.default_packet_size),
+                "timeout": int(settings.default_timeout_ms),
+                "headers": headers,
+            }
+
+            cv._local_stats = {
+                "state": "running", "total": 0, "success": 0, "fail": 0,
+                "qps": 0.0, "tx": 0,
+            }
+            cv._node_states = {}
+            collab_server.broadcast({"type": "start", "config": config})
+            cv._server_log(L(
+                f"手机端已广播开始: {proto}://{host}:{port}",
+                f"Start broadcast from mobile: {proto}://{host}:{port}",
+            ))
+            log.info(f"[Mobile] Broadcasted collaborative start: {proto}://{host}:{port} nodes={len(nodes)} rate={rate}")
+            return {"ok": True, "count": len(nodes), "state": "running"}
+
+        return self.call_gui(_start)
+
     def stop_collab(self) -> Dict[str, Any]:
         def _stop():
             from app.services.collab import collab_server
-            host_active = bool(getattr(collab_server, "_running", False) or getattr(collab_server, "_relay_running", False))
+            from app.ui.i18n import L
+            host_active = bool(getattr(collab_server, "active", False) or getattr(collab_server, "_code", None))
             if not host_active:
                 raise CompanionAPIError(409, "collab_not_hosting", "This PC is not currently hosting a collaborative session")
             collab_server.broadcast({"type": "stop"})
+            cv = getattr(self._win, "collab", None)
+            if cv is not None and hasattr(cv, "_server_log"):
+                cv._server_log(L("手机端已广播停止", "Stop broadcast from mobile"))
             log.info("[Mobile] Broadcasted collaborative stop")
             return {"ok": True}
 
         return self.call_gui(_stop)
+
+    def close_collab(self) -> Dict[str, Any]:
+        def _close():
+            from app.services.collab import collab_server
+            from app.ui.i18n import L
+            host_active = bool(getattr(collab_server, "active", False) or getattr(collab_server, "_code", None))
+            if not host_active:
+                return {"ok": True, "state": "idle"}
+            collab_server.shutdown()
+            cv = getattr(self._win, "collab", None)
+            if cv is not None:
+                cv._last_code = ""
+                cv._lan_addr = ""
+                cv._node_states = {}
+                cv.inviteBtn.hide()
+                cv.inviteValidHint.hide()
+                cv.pushStartBtn.setEnabled(False)
+                cv.pushStopBtn.setEnabled(False)
+                cv.copyLanBtn.hide()
+                cv.addrLabel.hide()
+                if hasattr(cv, "_server_log"):
+                    cv._server_log(L("手机端已关闭协同房间", "Collab room closed from mobile"))
+            log.info("[Mobile] Closed collaborative session")
+            return {"ok": True, "state": "idle"}
+
+        return self.call_gui(_close)
 
     def read_logs(self, limit: int = 50) -> Dict[str, Any]:
         limit = max(1, min(300, int(limit or 50)))
@@ -1214,9 +1502,36 @@ class _CompanionHandler(BaseHTTPRequestHandler):
                 self._send_json(200, bridge.command_agents(body.get("agent_ids") or [], cmd))
                 return
 
+            if method == "POST" and path == "/api/v1/collab/host":
+                self._require_control()
+                body = self._read_json_body()
+                raw_max = body.get("max_nodes", 8)
+                try:
+                    max_nodes = int(raw_max)
+                except (TypeError, ValueError):
+                    max_nodes = 8
+                self._send_json(200, bridge.host_collab(
+                    mode=str(body.get("mode") or "relay"),
+                    max_nodes=max_nodes,
+                ))
+                return
+
+            if method == "POST" and path == "/api/v1/collab/start":
+                self._require_control()
+                body = self._read_json_body()
+                self._send_json(200, bridge.start_collab(
+                    confirm_high_rate=bool(body.get("confirm_high_rate")),
+                ))
+                return
+
             if method == "POST" and path == "/api/v1/collab/stop":
                 self._require_control()
                 self._send_json(200, bridge.stop_collab())
+                return
+
+            if method == "POST" and path == "/api/v1/collab/close":
+                self._require_control()
+                self._send_json(200, bridge.close_collab())
                 return
 
             if method == "POST" and path == "/api/v1/gui/show":

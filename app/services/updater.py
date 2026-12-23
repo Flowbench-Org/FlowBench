@@ -239,23 +239,36 @@ def latest_tag_from_page(http=requests):
 def fetch_latest_release(http=requests) -> dict:
     """Check GitHub for the newest release.
 
-    The API gives the installer for an in-app update. When it fails, for
-    example once its hourly limit is used up, the release page still tells
-    which version is newest; the update then opens that page in the browser.
+    The API gives the installer and Markdown release notes for an in-app update.
+    When it fails, for example once its hourly limit is used up, the release page
+    still tells which version is newest; the update then opens that page in the browser.
     """
     try:
         r = http.get(_API_URL, timeout=8, headers={"Accept": "application/vnd.github+json"})
         r.raise_for_status()
         d = r.json()
         tag = str(d.get("tag_name", ""))
-        return {"ok": True, "tag": tag, "url": d.get("html_url") or LATEST_URL,
-                "newer": is_newer(tag), "asset": pick_setup_asset(d)}
+        return {
+            "ok": True,
+            "tag": tag,
+            "url": d.get("html_url") or LATEST_URL,
+            "newer": is_newer(tag),
+            "asset": pick_setup_asset(d),
+            "notes": str(d.get("body") or "").strip(),
+        }
     except Exception as api_error:
         try:
             tag, url = latest_tag_from_page(http)
         except Exception:
             raise api_error
-        return {"ok": True, "tag": tag, "url": url, "newer": is_newer(tag), "asset": None}
+        return {
+            "ok": True,
+            "tag": tag,
+            "url": url,
+            "newer": is_newer(tag),
+            "asset": None,
+            "notes": "",
+        }
 
 
 def check_error_kind(exc: BaseException) -> str:
@@ -330,6 +343,7 @@ def check_for_updates(parent=None, manual: bool = False, on_finished=None):
                     if manual:
                         _show_check_failure(parent, d, L)
                 elif d.get("newer"):
+                    _notify_settings_update(parent, d)
                     # 自动检查时，如果该版本已被用户跳过，不再弹窗
                     if not manual and settings.skip_version == d["tag"]:
                         pass
@@ -372,52 +386,231 @@ def _show_check_failure(parent, result, L):
     return bar
 
 
+def format_version_tag(tag: str) -> str:
+    clean = str(tag or "").strip().lstrip("vV")
+    return f"v{clean}" if clean else str(tag or "").strip()
+
+
+def version_badge_stylesheet(dark: bool, *, clickable: bool = False) -> str:
+    """Crisp blue rounded-outline pill style for highlighting new version numbers."""
+    if dark:
+        fg = "#8AB4F8"
+        bg = "rgba(23, 43, 77, 0.85)"
+        bg_hover = "rgba(33, 60, 104, 0.95)"
+        border = "rgba(138, 180, 248, 0.82)"
+    else:
+        fg = "#0B57D0"
+        bg = "rgba(232, 240, 254, 0.80)"
+        bg_hover = "rgba(211, 227, 253, 0.95)"
+        border = "rgba(11, 87, 208, 0.78)"
+    selector = "QPushButton" if clickable else "QLabel"
+    hover_rule = (
+        f" {selector}:hover {{ background-color: {bg_hover}; }}"
+        if clickable else ""
+    )
+    return (
+        f"{selector} {{"
+        f" color: {fg};"
+        f" background-color: {bg};"
+        f" border: 1.5px solid {border};"
+        f" border-radius: 11px;"
+        f" padding: 2px 10px;"
+        f" font-size: 12px;"
+        f" font-weight: 600;"
+        f"}}{hover_rule}"
+    )
+
+
+def _make_update_dialog(parent, tag, url, L, info=None):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+    from qfluentwidgets import (CaptionLabel, CheckBox, MessageBoxBase,
+                                SubtitleLabel, TextBrowser, isDarkTheme)
+    from app.ui.markdown_render import is_safe_external_url, markdown_to_html
+
+    info = info or {}
+    self_update = can_self_update(info)
+    notes = str(info.get("notes") or "").strip()
+    asset = info.get("asset") if isinstance(info.get("asset"), dict) else None
+    dark = bool(isDarkTheme())
+
+    box = MessageBoxBase(parent)
+    box.viewLayout.setSpacing(10)
+
+    # Header row: title + optional release page link
+    header_row = QHBoxLayout()
+    header_row.setContentsMargins(0, 0, 0, 0)
+    header_row.setSpacing(8)
+    title = SubtitleLabel(L("发现新版本", "Update available"), box)
+    header_row.addWidget(title)
+    header_row.addStretch(1)
+
+    page_url = url or LATEST_URL
+    link_color = "#8AB4F8" if dark else "#0B57D0"
+    open_page_btn = QPushButton(L("打开发布页", "Open release page"), box)
+    open_page_btn.setCursor(Qt.PointingHandCursor)
+    open_page_btn.setFlat(True)
+    open_page_btn.setStyleSheet(
+        f"QPushButton {{ color: {link_color}; background: transparent; border: none; "
+        f"font-size: 12px; font-weight: 500; padding: 2px 6px; border-radius: 6px; }}"
+        f"QPushButton:hover {{ background: {'rgba(138,180,248,0.12)' if dark else 'rgba(11,87,208,0.08)'}; }}"
+    )
+    open_page_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(page_url)))
+    header_row.addWidget(open_page_btn, 0, Qt.AlignVCenter)
+    box.viewLayout.addLayout(header_row)
+
+    # Version summary card: vCurrent -> [blue pill vNew] + asset info
+    card_bg = "rgba(255, 255, 255, 0.05)" if dark else "rgba(15, 23, 42, 0.035)"
+    card_border = "rgba(255, 255, 255, 0.09)" if dark else "rgba(15, 23, 42, 0.09)"
+    muted_fg = "#A6AEBC" if dark else "#5A6270"
+
+    ver_card = QFrame(box)
+    ver_card.setObjectName("updateVersionCard")
+    ver_card.setStyleSheet(
+        f"QFrame#updateVersionCard {{ background-color: {card_bg}; "
+        f"border: 1px solid {card_border}; border-radius: 10px; }}"
+    )
+    vc_layout = QVBoxLayout(ver_card)
+    vc_layout.setContentsMargins(12, 9, 12, 9)
+    vc_layout.setSpacing(4)
+
+    ver_row = QHBoxLayout()
+    ver_row.setContentsMargins(0, 0, 0, 0)
+    ver_row.setSpacing(8)
+
+    old_ver = QLabel(f"v{APP_VERSION}", ver_card)
+    old_ver.setStyleSheet(
+        f"color: {muted_fg}; font-size: 13px; font-weight: 500; background: transparent;"
+    )
+    arrow_lbl = QLabel("→", ver_card)
+    arrow_lbl.setStyleSheet(
+        f"color: {muted_fg}; font-size: 13px; background: transparent;"
+    )
+    new_badge = QLabel(format_version_tag(tag), ver_card)
+    new_badge.setObjectName("newVersionBadge")
+    new_badge.setStyleSheet(version_badge_stylesheet(dark, clickable=False))
+
+    ver_row.addWidget(old_ver)
+    ver_row.addWidget(arrow_lbl)
+    ver_row.addWidget(new_badge)
+    ver_row.addStretch(1)
+    vc_layout.addLayout(ver_row)
+
+    if asset and asset.get("name"):
+        size_bytes = int(asset.get("size") or 0)
+        size_part = f" · {_format_mb(size_bytes)}" if size_bytes > 0 else ""
+        asset_lbl = QLabel(f"{asset['name']}{size_part}", ver_card)
+        asset_lbl.setStyleSheet(
+            f"color: {muted_fg}; font-size: 11.5px; background: transparent;"
+        )
+        asset_lbl.setWordWrap(True)
+        vc_layout.addWidget(asset_lbl)
+
+    box.viewLayout.addWidget(ver_card)
+
+    # Action hint
+    hint_text = (
+        L("点“立即更新”将在软件内下载并自动安装，完成后自动重新打开 FlowBench。",
+          "Update now downloads and installs it, then reopens FlowBench automatically.")
+        if self_update else
+        L("点“去更新”将在浏览器中打开 GitHub 发布页下载安装包。",
+          "Click Update to open the GitHub Releases page in your browser.")
+    )
+    msg = CaptionLabel(hint_text, box)
+    msg.setWordWrap(True)
+    box.viewLayout.addWidget(msg)
+
+    # Rendered Markdown release notes card
+    notes_browser = None
+    if notes:
+        notes_bg = "#161A22" if dark else "#FFFFFF"
+        notes_header_bg = "rgba(255, 255, 255, 0.03)" if dark else "#F7F9FC"
+        notes_card = QFrame(box)
+        notes_card.setObjectName("releaseNotesCard")
+        notes_card.setStyleSheet(
+            f"QFrame#releaseNotesCard {{ background-color: {notes_bg}; "
+            f"border: 1px solid {card_border}; border-radius: 10px; }}"
+        )
+        nc_layout = QVBoxLayout(notes_card)
+        nc_layout.setContentsMargins(0, 0, 0, 0)
+        nc_layout.setSpacing(0)
+
+        header_bar = QWidget(notes_card)
+        header_bar.setObjectName("releaseNotesHeader")
+        header_bar.setStyleSheet(
+            f"QWidget#releaseNotesHeader {{ background-color: {notes_header_bg}; "
+            f"border-top-left-radius: 9px; border-top-right-radius: 9px; "
+            f"border-bottom: 1px solid {card_border}; }}"
+        )
+        hb_layout = QHBoxLayout(header_bar)
+        hb_layout.setContentsMargins(12, 6, 12, 6)
+        hb_lbl = QLabel(L("更新说明", "Release Notes"), header_bar)
+        hb_lbl.setStyleSheet(
+            f"color: {muted_fg}; font-size: 12px; font-weight: 600; background: transparent;"
+        )
+        hb_layout.addWidget(hb_lbl)
+        hb_layout.addStretch(1)
+        nc_layout.addWidget(header_bar)
+
+        notes_browser = TextBrowser(notes_card)
+        notes_browser.setReadOnly(True)
+        notes_browser.setOpenExternalLinks(False)
+        notes_browser.setFrameShape(QFrame.NoFrame)
+        notes_browser.viewport().setAutoFillBackground(False)
+        notes_browser.setStyleSheet(
+            "TextBrowser, QTextBrowser { background: transparent; border: none; padding: 8px 10px; }"
+        )
+        notes_browser.setHtml(markdown_to_html(notes, dark=dark))
+        notes_browser.anchorClicked.connect(
+            lambda qurl: QDesktopServices.openUrl(qurl)
+            if is_safe_external_url(qurl.toString()) else None
+        )
+        doc = notes_browser.document()
+        doc.setDocumentMargin(2)
+        doc.setTextWidth(442)
+        ideal_h = int(doc.size().height()) + 24
+        notes_browser.setFixedHeight(max(92, min(250, ideal_h)))
+        nc_layout.addWidget(notes_browser)
+        box.viewLayout.addWidget(notes_card)
+
+    # Compact preference checkboxes (direct layout so checkboxes inherit dialog surface cleanly)
+    checks_layout = QVBoxLayout()
+    checks_layout.setContentsMargins(0, 2, 0, 0)
+    checks_layout.setSpacing(6)
+    skipCheck = CheckBox(L("跳过此版本（不再提示本次更新）", "Skip this version (don't remind me again)"), box)
+    autoCheck = CheckBox(L("不再自动检查更新", "Don't check for updates automatically"), box)
+    checks_layout.addWidget(skipCheck)
+    checks_layout.addWidget(autoCheck)
+    box.viewLayout.addLayout(checks_layout)
+
+    box.widget.setFixedWidth(520 if notes else 468)
+    box.yesButton.setText(L("立即更新", "Update now") if self_update else L("去更新", "Update"))
+    box.cancelButton.setText(L("稍后再说", "Later"))
+
+    box.versionBadge = new_badge
+    box.notesBrowser = notes_browser
+    box.skipCheck = skipCheck
+    box.autoCheck = autoCheck
+    box.openPageButton = open_page_btn
+    return box
+
+
 def _show_update_dialog(parent, tag, url, L, info=None):
-    from qfluentwidgets import MessageBoxBase, TitleLabel, BodyLabel, CheckBox
     from app.services.settings import settings
 
     info = info or {}
     self_update = can_self_update(info)
-
-    # MessageBoxBase：内容加入 viewLayout，随内容自动调整卡片大小
-    box = MessageBoxBase(parent)
-
-    title = TitleLabel(L(f"发现新版本 {tag}", f"New version {tag} available"), box)
-    if self_update:
-        text = L(f"当前版本 v{APP_VERSION}，GitHub 已发布 {tag}。\n"
-                 "点“立即更新”会在软件内下载并自动安装，完成后自动重新打开 FlowBench。",
-                 f"Current version v{APP_VERSION}; {tag} is now on GitHub.\n"
-                 "Update now downloads and installs it, then reopens FlowBench automatically.")
-    else:
-        text = L(f"当前版本 v{APP_VERSION}，GitHub 已发布 {tag}。\n是否前往下载更新？",
-                 f"Current version v{APP_VERSION}; {tag} is now on GitHub.\n"
-                 f"Open the download page?")
-    msg = BodyLabel(text, box)
-    msg.setWordWrap(True)
-
-    skipCheck = CheckBox(L("跳过此版本（不再提示本次更新）", "Skip this version (don't remind me again)"), box)
-    autoCheck = CheckBox(L("不再自动检查更新", "Don't check for updates automatically"), box)
-
-    box.viewLayout.addWidget(title)
-    box.viewLayout.addWidget(msg)
-    box.viewLayout.addWidget(skipCheck)
-    box.viewLayout.addWidget(autoCheck)
-
-    box.widget.setFixedWidth(480)
-
-    box.yesButton.setText(L("立即更新", "Update now") if self_update else L("去更新", "Update"))
-    box.cancelButton.setText(L("稍后再说", "Later"))
-
+    box = _make_update_dialog(parent, tag, url, L, info)
     accepted = box.exec()
 
     # 保存用户选择
-    if skipCheck.isChecked():
+    if box.skipCheck.isChecked():
         settings.set("skip_version", tag)
     else:
         # 如果用户没勾选跳过，但当前 skip_version 正是此版本，清除它（手动触发更新时）
         if settings.skip_version == tag:
             settings.set("skip_version", "")
-    if autoCheck.isChecked():
+    if box.autoCheck.isChecked():
         if settings.set("auto_check_updates", False):
             _sync_settings_view(parent)
 
@@ -655,4 +848,18 @@ def _sync_settings_view(parent):
             sync()
     except Exception:
         # A headless updater check may not have a Settings page.
+        pass
+
+
+def _notify_settings_update(parent, info: dict):
+    """Display the blue new-version pill in Settings → About when an update is found."""
+    if parent is None or not isinstance(info, dict):
+        return
+    try:
+        window = parent.window() if hasattr(parent, "window") else parent
+        view = getattr(window, "settingsView", None)
+        setter = getattr(view, "set_available_update", None)
+        if callable(setter):
+            setter(info)
+    except Exception:
         pass

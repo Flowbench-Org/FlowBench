@@ -270,6 +270,7 @@ class _MockBridge:
         self.stress_state = "idle"
         self.paused = False
         self.agent_commands = []
+        self.collab_calls = []
         self.shutdown_calls = []
 
     def get_status(self, paired_count=0):
@@ -333,8 +334,21 @@ class _MockBridge:
         self.agent_commands.append((cmd_type, list(agent_ids)))
         return {"ok": True, "command": cmd_type, "results": [{"agent_id": a, "ok": True} for a in agent_ids]}
 
+    def host_collab(self, mode="relay", max_nodes=8):
+        self.collab_calls.append(("host", mode, int(max_nodes)))
+        return {"ok": True, "invite_code": "HOST5678", "mode": mode, "max_nodes": int(max_nodes), "lan_address": ""}
+
+    def start_collab(self, confirm_high_rate=False):
+        self.collab_calls.append(("start", bool(confirm_high_rate)))
+        return {"ok": True, "count": 2, "state": "running"}
+
     def stop_collab(self):
+        self.collab_calls.append(("stop",))
         return {"ok": True}
+
+    def close_collab(self):
+        self.collab_calls.append(("close",))
+        return {"ok": True, "state": "idle"}
 
     def read_logs(self, limit=50):
         return {"ok": True, "count": 1, "lines": ["2026-12-14 14:00:00 [INFO] ready"]}
@@ -435,6 +449,29 @@ class MobileCompanionHTTPTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(self.bridge.agent_commands[-2:], [("pause", ["s1"]), ("resume", ["s1"])])
 
+        # 6a. Collaborative testing host / start / stop / close routes
+        code, res = _http_json(
+            f"{self.base}/api/v1/collab/host", "POST",
+            {"mode": "relay", "max_nodes": 6}, token=token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["invite_code"], "HOST5678")
+        code, res = _http_json(
+            f"{self.base}/api/v1/collab/start", "POST",
+            {"confirm_high_rate": True}, token=token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["count"], 2)
+        code, _ = _http_json(f"{self.base}/api/v1/collab/stop", "POST", {}, token=token)
+        self.assertEqual(code, 200)
+        code, res = _http_json(f"{self.base}/api/v1/collab/close", "POST", {}, token=token)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["state"], "idle")
+        self.assertEqual(
+            self.bridge.collab_calls,
+            [("host", "relay", 6), ("start", True), ("stop",), ("close",)],
+        )
+
         # 6b. Remote PC shutdown & cancel + power permission gate
         code, res = _http_json(f"{self.base}/api/v1/system/shutdown", "POST", {"delay_seconds": 10}, token=token)
         self.assertEqual(code, 200)
@@ -532,6 +569,116 @@ class MobileCompanionHTTPTests(unittest.TestCase):
             self.assertAlmostEqual(ag["avg_ms"], 17.5, places=2)
             self.assertAlmostEqual(ag["progress"], 0.5, places=2)
             self.assertTrue(st["pc"]["allow_power"])
+
+            # Verify collaborative session snapshot (host mode with live nodes & logs) and stop_collab
+            from app.services.collab import collab_server
+            saved_collab_active = collab_server.active
+            saved_collab_code = collab_server._code
+            saved_collab_expiry = collab_server._expiry
+            saved_collab_max = collab_server._max_nodes
+            saved_collab_relay_mode = collab_server._relay_mode
+            saved_collab_relay_conn = collab_server._relay_connected
+            saved_collab_nodes = dict(collab_server._relay_nodes)
+            saved_logs = list(win.collab._log_lines)
+            try:
+                collab_server.active = True
+                collab_server._code = "ABCD2345"
+                collab_server._expiry = time.time() + 180
+                collab_server._max_nodes = 8
+                collab_server._relay_mode = True
+                collab_server._relay_connected = True
+                collab_server._relay_nodes = {
+                    "n1": {
+                        "name": "Node-Alpha",
+                        "stats": {"state": "running", "total": 500, "success": 495, "fail": 5, "qps": 62.5, "tx": 65536},
+                    },
+                    "n2": {
+                        "name": "Node-Beta",
+                        "stats": None,
+                    },
+                }
+                win.collab._log_lines = ["[17:00:00] Invite generated: ABCD2345"]
+                st_collab = bridge.get_status(paired_count=1)["collab"]
+                self.assertTrue(st_collab["active"])
+                self.assertEqual(st_collab["role"], "host")
+                self.assertEqual(st_collab["mode"], "relay")
+                self.assertEqual(st_collab["invite_code"], "ABCD2345")
+                self.assertGreater(st_collab["invite_remaining_seconds"], 0)
+                self.assertEqual(st_collab["max_nodes"], 8)
+                self.assertTrue(st_collab["relay_connected"])
+                self.assertEqual(st_collab["node_count"], 2)
+                self.assertEqual(st_collab["total"], 500)
+                self.assertEqual(st_collab["success"], 495)
+                self.assertEqual(st_collab["fail"], 5)
+                self.assertAlmostEqual(st_collab["qps"], 62.5, places=1)
+                self.assertEqual(st_collab["bytes_tx"], 65536)
+                self.assertEqual(len(st_collab["nodes"]), 2)
+                self.assertEqual(st_collab["nodes"][0]["name"], "Node-Alpha")
+                self.assertEqual(st_collab["nodes"][1]["state"], "waiting")
+                self.assertEqual(st_collab["logs"], ["[17:00:00] Invite generated: ABCD2345"])
+
+                with mock.patch.object(collab_server, "broadcast") as mock_bc:
+                    stop_res = bridge.stop_collab()
+                    self.assertTrue(stop_res["ok"])
+                    mock_bc.assert_called_once_with({"type": "stop"})
+
+                # Test host_collab (relay mode), start_collab validation & high-rate confirmation, and close_collab
+                with mock.patch.object(collab_server, "generate_invite", return_value="NEWCODE9") as mock_gen:
+                    host_res = bridge.host_collab(mode="relay", max_nodes=6)
+                    self.assertTrue(host_res["ok"])
+                    self.assertEqual(host_res["invite_code"], "NEWCODE9")
+                    self.assertEqual(host_res["mode"], "relay")
+                    mock_gen.assert_called_once_with(6, use_relay=True)
+
+                # Unauthorized target must be rejected
+                win.stress.targetEdit.setPlainText("unauth-collab.example.invalid")
+                win.stress.rateSpin.setValue(800)
+                with self.assertRaises(mc.CompanionAPIError) as ctx_unauth:
+                    bridge.start_collab(confirm_high_rate=False)
+                self.assertEqual(ctx_unauth.exception.code, "target_not_authorized")
+
+                # Authorized target with >500 QPS must require double confirmation with node_count & combined_rate
+                add_authorized("127.0.0.1", "unit-test")
+                win.stress.targetEdit.setPlainText("127.0.0.1")
+                win.stress.rateSpin.setValue(800)
+                with self.assertRaises(mc.CompanionAPIError) as ctx_hr:
+                    bridge.start_collab(confirm_high_rate=False)
+                self.assertEqual(ctx_hr.exception.code, "high_rate_confirmation_required")
+                self.assertEqual(ctx_hr.exception.extra["node_count"], 2)
+                self.assertEqual(ctx_hr.exception.extra["combined_rate"], 1600)
+
+                # Confirmed start_collab broadcasts start config to nodes
+                with mock.patch.object(collab_server, "broadcast") as mock_bc_start:
+                    start_res = bridge.start_collab(confirm_high_rate=True)
+                    self.assertTrue(start_res["ok"])
+                    self.assertEqual(start_res["count"], 2)
+                    mock_bc_start.assert_called_once()
+                    sent_payload = mock_bc_start.call_args[0][0]
+                    self.assertEqual(sent_payload["type"], "start")
+                    self.assertEqual(sent_payload["config"]["target"], "127.0.0.1")
+                    self.assertEqual(sent_payload["config"]["rate"], 800)
+
+                # Empty nodes list blocks start_collab
+                collab_server._relay_nodes = {}
+                with self.assertRaises(mc.CompanionAPIError) as ctx_no_nodes:
+                    bridge.start_collab(confirm_high_rate=True)
+                self.assertEqual(ctx_no_nodes.exception.code, "collab_no_nodes")
+
+                # close_collab shuts down the room
+                with mock.patch.object(collab_server, "shutdown") as mock_sd_collab:
+                    close_res = bridge.close_collab()
+                    self.assertTrue(close_res["ok"])
+                    self.assertEqual(close_res["state"], "idle")
+                    mock_sd_collab.assert_called_once()
+            finally:
+                collab_server.active = saved_collab_active
+                collab_server._code = saved_collab_code
+                collab_server._expiry = saved_collab_expiry
+                collab_server._max_nodes = saved_collab_max
+                collab_server._relay_mode = saved_collab_relay_mode
+                collab_server._relay_connected = saved_collab_relay_conn
+                collab_server._relay_nodes = saved_collab_nodes
+                win.collab._log_lines = saved_logs
 
             # Verify DesktopCompanionBridge.shutdown_pc & cancel_shutdown invoke OS helpers safely
             with mock.patch.object(mc, "_schedule_os_shutdown") as mock_sd, \
