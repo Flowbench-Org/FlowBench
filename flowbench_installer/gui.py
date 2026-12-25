@@ -17,14 +17,15 @@ from typing import Callable, List, Optional
 
 from PySide6.QtCore import (QEvent, QLocale, QPoint, QPointF, QRect, QRectF, QSize, QThread, Qt,
                             QTimer, Signal)
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QRegion
+from PySide6.QtGui import QColor, QFont, QHoverEvent, QIcon, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (Action, BodyLabel, CaptionLabel, CheckableMenu, CheckBox,
                             FluentIcon, FluentTranslator, HyperlinkButton, IconWidget, InfoBarIcon,
-                            LineEdit, MenuIndicatorType, MessageBox, PrimaryPushButton,
+                            LineEdit, MenuAnimationType, MenuIndicatorType, MessageBox, PrimaryPushButton,
                             PushButton, SubtitleLabel, Theme, ToolTipFilter,
                             ToolTipPosition, TransparentPushButton, TransparentToolButton,
                             getFont, isDarkTheme, qconfig, setTheme)
+from qfluentwidgets.components.widgets.menu import DropDownMenuAnimationManager
 from qframelesswindow import FramelessWindow, TitleBar, TitleBarButton
 
 from flowbench_installer import core, visuals, winplat
@@ -33,6 +34,21 @@ from flowbench_installer.session import SetupSession
 SECONDARY = (QColor(0, 0, 0, 158), QColor(255, 255, 255, 178))
 ERROR = (QColor("#c42b1c"), QColor("#ff99a4"))
 WARNING = (QColor("#9d5d00"), QColor("#fce100"))
+
+_LANGUAGE_DROP_DOWN = "flowbench.installer.language"
+
+
+@DropDownMenuAnimationManager.register(_LANGUAGE_DROP_DOWN)
+class _LanguageMenuAnimation(DropDownMenuAnimationManager):
+    """Use Qt's global-position hover overload during the Fluent dropdown."""
+
+    def _updateMenuViewport(self):
+        view = self.menu.view
+        view.viewport().update()
+        view.setAttribute(Qt.WA_UnderMouse, True)
+        pos = QPointF()
+        event = QHoverEvent(QEvent.HoverEnter, pos, view.mapToGlobal(pos), QPointF(1, 1))
+        QApplication.sendEvent(view, event)
 
 
 class StepWorker(QThread):
@@ -314,7 +330,8 @@ class InstallerWindow(FramelessWindow):
         menu.aboutToHide.connect(menu.deleteLater)
         button = self.titleBar.languageButton
         width = menu.sizeHint().width()
-        menu.exec(button.mapToGlobal(QPoint(button.width() - width + 12, button.height())))
+        pos = button.mapToGlobal(QPoint(button.width() - width + 12, button.height()))
+        menu.exec(pos, aniType=_LANGUAGE_DROP_DOWN if self.motion else MenuAnimationType.NONE)
 
     def _on_language_action(self, _checked=False):
         action = self.sender()

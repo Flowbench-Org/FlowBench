@@ -41,6 +41,8 @@ def main(argv=None) -> int:
     base = bundle_dir()
     payload_dir = Path(args.payload_dir) if args.payload_dir else base / "payload"
 
+    from app.qt_lifetime import register_qt_cleanup
+    register_qt_cleanup()
     from PySide6.QtCore import QLocale
     from PySide6.QtWidgets import QApplication, QMessageBox
     from PySide6.QtGui import QColor

@@ -415,7 +415,7 @@ class MCPProtocolAndTransportTests(unittest.TestCase):
         # 7. Non-ASCII Bearer token + Windows exclusive bind + chunked POST body.
         utf8_tok = "令牌-token-123"
         srv_u = MCPHTTPServer(self.server, host="127.0.0.1", port=0, token=utf8_tok)
-        u_url = srv_u.start()
+        srv_u.start()
         self.addCleanup(srv_u.stop)
         if sys.platform == "win32":
             srv_dup = MCPHTTPServer(self.server, host="127.0.0.1", port=srv_u.bound_port, token=utf8_tok)

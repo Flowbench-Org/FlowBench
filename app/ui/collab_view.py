@@ -5,11 +5,11 @@ import threading
 
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, InfoBar,
-                            InfoBarPosition, LineEdit, PrimaryPushButton,
+                            LineEdit, PrimaryPushButton,
                             PushButton, ScrollArea, SimpleCardWidget, SpinBox,
-                            StrongBodyLabel, SubtitleLabel, SwitchButton)
+                            StrongBodyLabel, SubtitleLabel)
 
 from app.services.auth import (add_authorized, build_http_url, is_authorized,
                                normalize_host)
@@ -23,7 +23,6 @@ from app.ui.stress_view import HIGH_RATE, MiniStat, fmt_bytes
 
 
 class CollabView(ScrollArea):
-    _net_info_ready = Signal(dict)
     _join_result_ready = Signal(bool, str, str)  # ok, msg, code
 
     def __init__(self, parent=None):
@@ -109,11 +108,7 @@ class CollabView(ScrollArea):
         addr_row = QHBoxLayout()
         self.copyLanBtn = PushButton(L("复制局域网地址", "Copy LAN Address"), self.hostCard)
         self.copyLanBtn.clicked.connect(self._copy_lan)
-        self.adminBtn = PushButton(L("以管理员重启并放行防火墙", "Restart as admin to open firewall"), self.hostCard)
-        self.adminBtn.clicked.connect(self._restart_as_admin)
-        self.adminBtn.hide()
         addr_row.addWidget(self.copyLanBtn)
-        addr_row.addWidget(self.adminBtn)
         addr_row.addStretch(1)
         hl.addLayout(addr_row)
 
@@ -219,7 +214,6 @@ class CollabView(ScrollArea):
         root.addStretch(1)
 
         # 信号
-        self._net_info_ready.connect(self._on_net_info)
         self._join_result_ready.connect(self._on_join_result)
         collab_server.log_msg.connect(self._server_log)
         collab_server.nodes_changed.connect(self._update_node_stats)
@@ -230,7 +224,6 @@ class CollabView(ScrollArea):
         engine.snapshot.connect(self._on_local_snapshot)
         engine.report_ready.connect(self._on_remote_report)
         engine.started.connect(self._on_remote_engine_started)
-        self._waiting_remote = False
         self._startup_busy = False   # 远程启动时的等待遮罩标记
         self._startup_busy_serial = 0
         self._remote_start_config = None  # 延迟启动时暂存配置
@@ -278,7 +271,6 @@ class CollabView(ScrollArea):
                 f"Relay mode: routed via {relay_desc}, WAN nodes supported, no server setup needed."))
             self.addrLabel.hide()
             self.copyLanBtn.hide()
-            self.adminBtn.hide()
         else:
             self.relayHint.setText(L(
                 "直连模式：节点需与主控在同一局域网。",
@@ -289,7 +281,6 @@ class CollabView(ScrollArea):
             else:
                 self.addrLabel.hide()
             self.copyLanBtn.hide()  # 生成邀请码后才显示复制按钮
-            self.adminBtn.hide()  # 局域网模式默认不需要特殊防火墙配置（子网内通常放行）
 
         # 节点侧
         if is_relay:
@@ -372,7 +363,6 @@ class CollabView(ScrollArea):
             self._server_log(L("已生成邀请码（局域网直连模式）", "Invite generated (LAN direct mode)"))
             lan = self._get_lan_ip_simple()
             self._lan_addr = f"{lan}:{PORT}"
-            self._pub_addr = ""  # 局域网模式不使用公网地址
             self.addrLabel.setText(L(
                 f"局域网地址：{self._lan_addr}  ← 内网节点连这个",
                 f"LAN address: {self._lan_addr}  ← for LAN nodes"))
@@ -404,72 +394,6 @@ class CollabView(ScrollArea):
         """简单获取局域网IP，不进行公网探测。"""
         from app.services.network import get_lan_ip
         return get_lan_ip()
-
-    def _probe_net(self):
-        """后台线程：探测公网 IP + UPnP 自动端口映射 + 防火墙放行。"""
-        from app.services.network import (add_firewall_rule, get_lan_ip,
-                                          get_public_ip, upnp_map)
-        lan = get_lan_ip()
-        pub = get_public_ip()
-        fw_ok = add_firewall_rule()
-        up_ok, up_info = upnp_map()
-        self._net_info_ready.emit({
-            "lan": lan, "pub": pub, "fw": fw_ok,
-            "up": up_ok, "up_ip": up_info if up_ok else None,
-        })
-
-    def _on_net_info(self, d):
-        pub, lan = d["pub"], d["lan"]
-        lines = []
-        is_v6 = bool(pub) and ":" in pub
-        if d["up"]:
-            ext = d["up_ip"] or pub
-            self._pub_addr = f"[{ext}]:{PORT}" if ":" in ext else f"{ext}:{PORT}"
-            lines.append(L(f"外网地址（UPnP 已自动映射）：{self._pub_addr}  ← 外网节点连这个",
-                           f"WAN address (UPnP auto-mapped): {self._pub_addr}  ← for WAN nodes"))
-        elif pub and is_v6:
-            self._pub_addr = f"[{pub}]:{PORT}"
-            lines.append(L(f"外网地址（IPv6，无需端口映射，直连可用）：{self._pub_addr}  ← 外网节点连这个",
-                           f"WAN address (IPv6, no port mapping needed): {self._pub_addr}  ← for WAN nodes"))
-        elif pub:
-            self._pub_addr = f"{pub}:{PORT}"
-            lines.append(L(f"公网 IP：{self._pub_addr}（IPv4，需在路由器转发 TCP {PORT} 到本机，或使用中继模式）",
-                           f"Public IP: {self._pub_addr} (IPv4; forward TCP {PORT} on router, or use Relay mode)"))
-        else:
-            self._pub_addr = ""
-            lines.append(L("无法探测公网 IP（建议切换到中继模式）",
-                           "Cannot detect public IP (consider switching to Relay mode)"))
-        self._lan_addr = f"{lan}:{PORT}"
-        lines.append(L(f"局域网地址：{self._lan_addr}  ← 内网节点连这个",
-                       f"LAN address: {self._lan_addr}  ← for LAN nodes"))
-        if d["fw"]:
-            self.adminBtn.hide()
-            lines.append(L(f"防火墙：已放行 TCP {PORT}", f"Firewall: TCP {PORT} allowed"))
-        else:
-            self.adminBtn.show()
-            lines.append(L(f"防火墙：尚未放行 TCP {PORT}，点击下方按钮以管理员身份重启后自动放行",
-                           f"Firewall: TCP {PORT} not allowed yet; click the button below to elevate"))
-        self.addrLabel.setText("\n".join(lines))
-        self.addrLabel.show()  # 有内容了，显示地址标签
-        self.copyLanBtn.show()
-
-    def _restart_as_admin(self):
-        """通过 UAC 以管理员身份重启本程序，以自动放行防火墙。"""
-        import ctypes
-        import os
-        import sys
-        try:
-            params = "" if getattr(sys, "frozen", False) else f'"{os.path.abspath(sys.argv[0])}"'
-            ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
-            if ret > 32:
-                log.info(L("请求管理员权限重启以放行防火墙。", "Requesting admin restart to open firewall."))
-                QGuiApplication.quit()
-            else:
-                InfoBar.warning(L("未授权", "Not elevated"),
-                                L("您拒绝了 UAC 授权，防火墙未能放行", "UAC denied; firewall not opened"),
-                                parent=self.window())
-        except Exception as e:
-            InfoBar.error(L("失败", "Failed"), str(e), parent=self.window())
 
     def _copy_invite(self):
         code = getattr(self, "_last_code", None)
@@ -824,7 +748,6 @@ class CollabView(ScrollArea):
 
     def _on_remote_report(self, r):
         """本地节点压测结束：上报最终结果并写入协同日志。"""
-        self._waiting_remote = False
         self._startup_busy = False
         win = self.window()
         if hasattr(win, "hide_busy"):

@@ -11,9 +11,8 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QObject, Signal, QTimer
+from PySide6.QtCore import QObject, Signal
 
-from app.services.settings import settings
 from app.ui.i18n import L
 
 PORT = 50505

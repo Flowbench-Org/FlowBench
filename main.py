@@ -13,6 +13,7 @@ if "--mcp" in sys.argv[1:]:
     sys.exit(_mcp_main(_mcp_argv))
 
 # 崩溃诊断：C 层闪退（如 paho-mqtt 线程崩溃、Qt 访问违例）时把所有线程堆栈写入 crash.log
+import atexit
 import faulthandler
 _crash_log_dir = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FlowBench", "logs")
 try:
@@ -26,8 +27,10 @@ except OSError:
             "a", encoding="utf-8")
     except OSError:
         _crash_log_file = open(os.devnull, "w", encoding="utf-8")
+atexit.register(_crash_log_file.close)
 try:
     faulthandler.enable(_crash_log_file)
+    atexit.register(faulthandler.disable)
 except (RuntimeError, OSError):
     pass
 
@@ -48,8 +51,12 @@ if getattr(sys, "frozen", False):
     ctypes.windll.kernel32.LoadLibraryExW(
         os.path.join(_pyside_dir, "QtCore.pyd"), 0, 8)
 
+from app.qt_lifetime import register_qt_cleanup
+
+register_qt_cleanup()
+
 # 仅导入最核心、最轻量的模块，确保启动画面能第一时间显示
-from PySide6.QtCore import QLocale, QTimer, QSize, QLockFile
+from PySide6.QtCore import QLocale, QTimer, QLockFile
 from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication

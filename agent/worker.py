@@ -6,7 +6,6 @@ Windows Server, and other Python platforms without a desktop environment.
 from __future__ import annotations
 
 import socket
-import statistics
 import threading
 import time
 from collections import deque

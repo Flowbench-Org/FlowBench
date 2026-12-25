@@ -604,11 +604,6 @@ class AnimatedLogo(QWidget):
         self._liquid = None
         self.update()
 
-    def clear_badge(self):
-        self._badge_start = None
-        self._ghost = False
-        self.update()
-
     def has_badge(self) -> bool:
         return self._badge_start is not None
 

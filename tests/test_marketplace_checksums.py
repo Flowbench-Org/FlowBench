@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -27,7 +28,8 @@ class MarketplaceChecksumTests(unittest.TestCase):
         self.save_index()
 
     def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        return subprocess.run(["git", *args], cwd=self.root, env=os.environ.copy(),
+                              check=True, capture_output=True)
 
     def save_index(self):
         self.index.write_text(json.dumps({"plugins": self.entries}), encoding="utf-8")

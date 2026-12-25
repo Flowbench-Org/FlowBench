@@ -1,6 +1,8 @@
 import ast
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -40,6 +42,32 @@ class GuiStartupTests(unittest.TestCase):
         for filename in ("app_logo.png", "app_logo_dark.png"):
             with self.subTest(filename=filename):
                 self.assertFalse(QPixmap(splash._resource_path(filename)).isNull())
+
+    def test_gui_interpreter_shutdown_releases_qt_properties(self):
+        # Shutdown diagnostics are emitted after pytest's warning capture ends.
+        script = """
+import gc
+gc.set_debug(gc.DEBUG_UNCOLLECTABLE)
+import main
+from qfluentwidgets import ProgressBar
+app = main.QApplication([])
+bar = ProgressBar()
+bar.setValue(42)
+assert bar.value() == 42
+bar.close()
+"""
+        with tempfile.TemporaryDirectory() as profile:
+            result = subprocess.run(
+                [sys.executable, "-W", "error", "-c", script],
+                cwd=Path(main.__file__).resolve().parent,
+                env=dict(os.environ, APPDATA=profile, LOCALAPPDATA=profile, QT_QPA_PLATFORM="offscreen"),
+                capture_output=True, timeout=30,
+            )
+        errors = result.stderr.decode(errors="replace")
+        self.assertEqual(result.returncode, 0, errors)
+        self.assertNotIn("ResourceWarning", errors)
+        self.assertNotIn("gc: uncollectable", errors)
+        self.assertNotIn("Exception ignored", errors)
 
     def test_splash_subtitle_follows_language_in_both_themes(self):
         for language, expected in (

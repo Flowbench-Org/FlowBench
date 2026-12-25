@@ -433,16 +433,6 @@ class StressEngine(QObject):
         except Exception as e:
             return False, type(e).__name__
 
-    def _qps(self):
-        with self._lock:
-            if not self._buckets:
-                return 0.0
-            now = time.monotonic()
-            cutoff = now - 1.0
-            while self._buckets and self._buckets[0][0] < cutoff:
-                self._buckets.popleft()
-            return float(sum(b[1] for b in self._buckets))
-
     def _supervise(self):
         poll_interval = 0.1  # 更频繁的检测间隔，UI更流畅、停止响应更快
         stop_deadline = None
@@ -752,7 +742,6 @@ class MultiStressEngine(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(500)
         self._timer.timeout.connect(self._emit_aggregate)
-        self._first_snap_emitted = False
 
     @property
     def paused(self) -> bool:
@@ -772,10 +761,8 @@ class MultiStressEngine(QObject):
         self._children = []
         self._snaps = {}
         self._reports = {}
-        self._first_snap_emitted = False
         self._is_paused = False
         self._ready_count = 0
-        self._expected = len(configs)
         all_ok = False
         for i, c in enumerate(configs):
             e = make_child_engine(c)

@@ -8,7 +8,6 @@ import re
 from collections import deque
 from datetime import datetime
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFileDialog, QGridLayout, QHBoxLayout, QLabel,
                                QProgressBar, QVBoxLayout, QWidget)
 from qfluentwidgets import (CaptionLabel, ComboBox, InfoBar, PushButton,

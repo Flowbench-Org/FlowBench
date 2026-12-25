@@ -174,6 +174,7 @@ class RustStressJob:
         self.engine_version = None
         self._reported = False
         self._job_sent = False
+        self._reader_done = False
         self._lock = threading.Lock()
         self._stdin_lock = threading.Lock()
         self._hello = threading.Event()
@@ -220,8 +221,10 @@ class RustStressJob:
         # instant the engine reads it still yields a report from _finish
         # (which reports only when _job_sent is set). Roll back on failure.
         with self._lock:
+            if self._reader_done or self._reported:
+                return self._reported
             self._job_sent = True
-        self.running = True
+            self.running = True
         try:
             with self._stdin_lock:
                 self.proc.stdin.write(command + "\n")
@@ -353,8 +356,26 @@ class RustStressJob:
             self._finish()
 
     def _finish(self):
+        # Claim an interrupted job before waiting for stdin. The writer may
+        # still hold that lock and must not retry an already reported job.
+        with self._lock:
+            self._reader_done = True
+            interrupted = self._job_sent and not self._reported
+            if interrupted:
+                self._reported = True
+                self.running = False
+        try:
+            if interrupted:
+                self.on_report(self._error_report("engine exited without a report"))
+        finally:
+            self._close_engine()
+
+    def _close_engine(self):
         proc = self.proc
         if proc is not None:
+            # The reader owns the output pipe, including on early error exits.
+            if proc.stdout is not None:
+                proc.stdout.close()
             # Close stdin so an engine still waiting on it (EOF == stop)
             # exits, and so the pipe fd is not leaked.
             with self._stdin_lock:
@@ -367,11 +388,6 @@ class RustStressJob:
                 proc.wait(timeout=EXIT_TIMEOUT)
             except Exception:
                 self._terminate()
-        # A crash with no report would otherwise hang the agent on a job that
-        # never completes; synthesize a failed report instead. Only once the
-        # job was actually sent, so a refused handshake never reports.
-        if self._job_sent and not self._reported:
-            self._emit_report(self._error_report("engine exited without a report"))
 
     def _emit_report(self, report):
         with self._lock:

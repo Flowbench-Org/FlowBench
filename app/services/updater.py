@@ -21,7 +21,6 @@ from PySide6.QtGui import QDesktopServices
 from app.services.version import APP_VERSION
 
 REPO = "Flowbench-Org/FlowBench"
-RELEASES_URL = f"https://github.com/{REPO}/releases"
 LATEST_URL = f"https://github.com/{REPO}/releases/latest"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 

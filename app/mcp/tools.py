@@ -1,7 +1,7 @@
 """Tool, resource and prompt registration for the FlowBench MCP server."""
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from app.mcp.controller import APP_VERSION, FlowBenchController, HIGH_RATE
 from app.mcp.protocol import MCPServer

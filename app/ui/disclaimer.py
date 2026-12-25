@@ -1,5 +1,4 @@
 """首次启动免责声明与目标授权对话框。"""
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import BodyLabel, CheckBox, MessageBoxBase, SubtitleLabel, TextEdit
 

@@ -62,7 +62,6 @@ class MainWindow(FluentWindow):
         self.setMinimumSize(self._minimum_size)
         self._first_show = True
         self._control_reveals = []
-        self._nav_reveal = None
         self._pending_reveal_interface = None
         self._reveal_serial = 0
         self._page_animations_enabled = bool(settings.animations_enabled)
@@ -463,7 +462,6 @@ class MainWindow(FluentWindow):
             self._stop_page_transition()
 
         self._clear_control_reveals()
-        self._clear_reveal("_nav_reveal")
         self._pending_reveal_interface = interface
         self._reveal_serial += 1
         reveal_serial = self._reveal_serial
@@ -488,7 +486,6 @@ class MainWindow(FluentWindow):
             QTimer.singleShot(
                 delay,
                 lambda: self._start_control_reveals(reveal_serial))
-            self._animate_navigation_reveal(interface.objectName())
 
     def set_page_animations_enabled(self, enabled: bool):
         """Immediately enable or disable all main page transition effects."""
@@ -498,7 +495,6 @@ class MainWindow(FluentWindow):
             self._reveal_serial += 1
             self._pending_reveal_interface = None
             self._clear_control_reveals()
-            self._clear_reveal("_nav_reveal")
         self._page_animations_enabled = enabled
         self.stackedWidget.setAnimationEnabled(enabled)
 
@@ -712,62 +708,6 @@ class MainWindow(FluentWindow):
         except RuntimeError:
             pass
 
-    def _animate_navigation_reveal(self, route_key: str):
-        """Keep navigation items stable while Fluent expands/collapses the rail.
-
-        Applying a second opacity effect to navigation items races the native
-        navigation animation and can leave labels with stale geometry after a
-        collapse/expand cycle. Page content still uses its normal transition.
-        """
-        self._clear_reveal("_nav_reveal")
-
-    def _start_reveal(self, widget, state_name: str,
-                      start_opacity: float, duration: int):
-        if widget.graphicsEffect() is not None:
-            return
-        effect = QGraphicsOpacityEffect(widget)
-        effect.setOpacity(start_opacity)
-        widget.setGraphicsEffect(effect)
-
-        animation = QPropertyAnimation(effect, b"opacity", self)
-        animation.setStartValue(start_opacity)
-        animation.setEndValue(1.0)
-        animation.setDuration(duration)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        state = (widget, effect, animation)
-        setattr(self, state_name, state)
-        animation.finished.connect(
-            lambda: self._finish_reveal(state_name, state))
-        animation.start()
-
-    def _finish_reveal(self, state_name: str, state):
-        if getattr(self, state_name, None) is not state:
-            return
-        setattr(self, state_name, None)
-        self._restore_revealed_widget(state)
-
-    def _clear_reveal(self, state_name: str):
-        state = getattr(self, state_name, None)
-        if state is None:
-            return
-        setattr(self, state_name, None)
-        self._restore_revealed_widget(state)
-
-    @staticmethod
-    def _restore_revealed_widget(state):
-        widget, effect, animation = state
-        try:
-            animation.stop()
-            animation.deleteLater()
-        except RuntimeError:
-            pass
-        try:
-            effect.setOpacity(1.0)
-            if widget.graphicsEffect() is effect:
-                widget.setGraphicsEffect(None)
-        except RuntimeError:
-            pass
-
     def go_dashboard(self):
         self._go_to(self.dashboard)
 
@@ -833,7 +773,6 @@ class MainWindow(FluentWindow):
             # not run a second full-page reveal while Qt is still settling the
             # FluentWindow layout; it causes visible flashing on launch.
             self._clear_control_reveals()
-            self._clear_reveal("_nav_reveal")
             self._pending_reveal_interface = None
             self._reveal_serial += 1
         self._ensure_overlay()
@@ -863,9 +802,3 @@ class MainWindow(FluentWindow):
         overlay = getattr(self, "_busy_overlay", None)
         if overlay:
             overlay.hide()
-
-    def set_busy_text(self, text: str, sub_text: str = ""):
-        """更新加载遮罩的文字。"""
-        overlay = getattr(self, "_busy_overlay", None)
-        if overlay:
-            overlay.set_text(text, sub_text)

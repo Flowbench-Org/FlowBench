@@ -6,8 +6,6 @@ import threading
 import time
 from collections import deque
 
-from app.services.settings import settings
-
 
 class AuditLog:
     def __init__(self):

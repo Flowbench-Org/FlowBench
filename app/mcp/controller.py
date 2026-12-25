@@ -20,10 +20,8 @@ import platform
 import re
 import secrets
 import socket
-import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -32,7 +30,7 @@ from collections import Counter, deque
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from agent.hub import HubHandler, HubState

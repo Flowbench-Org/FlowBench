@@ -25,7 +25,6 @@ from app.ui.i18n import L
 
 HIGH_RATE = 500  # 高速率二次确认阈值
 CONFIG_VERSION = 1  # 配置文件格式版本，用于将来兼容
-REMOTE_ACTIVE_COLOR = "#00B7C3"
 
 # 错误码 -> 双语文案（引擎只存错误码，这里按当前语言翻译）
 _ERR_TEXT = {
@@ -174,7 +173,6 @@ class StressView(ScrollArea):
         engine.paused_changed.connect(self._on_engine_paused_changed)
         qconfig.themeChanged.connect(self._refresh_theme_colors)
         self._dur_unit_idx = 0  # 持续时间单位索引（秒/分/时/天）
-        self._waiting_start = False
         self._startup_busy = False   # 是否正在显示启动等待遮罩
         self._startup_busy_serial = 0
         self._startup_configs = None # 延迟启动时暂存配置
@@ -1171,7 +1169,6 @@ class StressView(ScrollArea):
 
     def _on_report(self, r):
         # 压测结束，隐藏等待遮罩
-        self._waiting_start = False
         self._startup_busy = False
         win = self.window()
         if hasattr(win, "hide_busy"):
@@ -1442,12 +1439,3 @@ class StressView(ScrollArea):
         except Exception as e:
             InfoBar.error(L("导出失败", "Export failed"), str(e),
                           parent=self.window(), duration=6000)
-
-    def fill_defaults(self, target="", port=80, protocol="HTTP"):
-        """快速开始入口。"""
-        if target:
-            self.targetEdit.setPlainText(target)
-        self.portSpin.setValue(port)
-        idx = self.protoCombo.findText(protocol)
-        if idx >= 0:
-            self.protoCombo.setCurrentIndex(idx)

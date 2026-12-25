@@ -459,7 +459,6 @@ class MarketCard(SimpleCardWidget):
         self.userActions.setVisible(not is_owner)
         self.favoriteBtn.setVisible(bool(is_owner))
         self.userFavoriteBtn.setVisible(not is_owner)
-        self._is_owner = bool(is_owner)
 
     def _refresh_unpublish_style(self, *_):
         """主题重载后恢复“下架”按钮的危险操作语义色。"""
@@ -525,7 +524,6 @@ class MarketCard(SimpleCardWidget):
 
     def _unpublish(self):
         """下架插件：创建移除 PR。"""
-        pid = self.entry.get("id", "?")
         name = self._txt(self.entry.get("name"))
         box = MessageBox(
             L("下架插件", "Unpublish Plugin"),
@@ -1239,7 +1237,6 @@ class PluginMarketPage(QWidget):
         plugin_manager.changed.connect(self._schedule_refresh_buttons)
         self._load_github_identity()
         self._all_cards = []
-        self._last_visible_count = 0
         self._market_source_suffix = ""
         self._incompatible_count = 0
         self._load()
@@ -1900,7 +1897,6 @@ class PluginMarketPage(QWidget):
             card.setVisible(ok)
             if ok:
                 visible += 1
-        self._last_visible_count = visible
         total = len(getattr(self, "_all_cards", []))
         active = bool(tokens or self._filter_cat != "all"
                       or self._filter_state != "all" or self._favorites_only)
@@ -1946,13 +1942,11 @@ class PluginMarketPage(QWidget):
             self._resort()
 
     def install_card(self, card: MarketCard):
-        self._active_card = card
         self.client.install(card.entry)
 
     def unpublish_card(self, card: MarketCard):
         """下架插件：需要 GitHub 授权后创建移除 PR。"""
         entry = card.entry
-        pid = entry.get("id", "?")
         if not self.can_unpublish(entry):
             InfoBar.warning(
                 L("无权下架", "Unpublish not allowed"),

@@ -22,7 +22,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from agent.engine_bridge import RustStressJob, find_engine_binary
-from agent.worker import HeadlessStressJob
 from app.services.auth import add_authorized
 from app.services.mobile_companion import DesktopCompanionBridge, MobileCompanionService
 from app.services.qrcode_gen import encode_qr, render_qr_qimage

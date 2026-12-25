@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import unittest
+import warnings
 import weakref
 from pathlib import Path
 from unittest import mock
@@ -405,6 +406,18 @@ class WizardTests(unittest.TestCase):
         self.assertFalse(win.chinese)
         self.assertEqual(changed, [False])
         self.assertEqual(win.startButton.text(), "Get started")
+
+    def test_language_menu_hover_during_animation(self):
+        win = self.wizard(motion=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            win.show_language_menu()
+            menu = win._language_menu
+            animation = menu.aniManager.ani
+            animation.setCurrentTime(animation.duration() // 2)
+            animation.setCurrentTime(animation.duration())
+            menu.close()
+        self.assertEqual([str(w.message) for w in caught], [])
 
     def test_language_switch_mid_install_keeps_the_state(self):
         win = self.wizard()

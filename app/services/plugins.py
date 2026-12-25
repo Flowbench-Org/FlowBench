@@ -556,7 +556,6 @@ class PluginManager(QObject):
         if existing is not None and existing.plugin is not None:
             self.unload(target_pid)
 
-        entry = None
         try:
             if is_dir:
                 # Importing a folder that is already inside the plugin
@@ -570,7 +569,6 @@ class PluginManager(QObject):
                 alt_file = os.path.join(root, f"{target_pid}.py")
                 if os.path.isfile(alt_file):
                     os.remove(alt_file)
-                entry = os.path.join(dst, "main.py")
             else:
                 # 源和目标相同则跳过复制（文件已就位）
                 if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dst)):
@@ -578,7 +576,6 @@ class PluginManager(QObject):
                 alt_dir = os.path.join(root, target_pid)
                 if os.path.isdir(alt_dir) and os.path.isfile(os.path.join(alt_dir, "main.py")):
                     shutil.rmtree(alt_dir)
-                entry = dst
         except Exception as e:
             return False, L(f"复制失败：{e}", f"Copy failed: {e}")
 

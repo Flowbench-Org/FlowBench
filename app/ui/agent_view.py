@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (QBoxLayout, QFileDialog, QGridLayout, QHBoxLayout,
-                               QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+                               QSizePolicy, QVBoxLayout, QWidget)
 from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, CompactSpinBox,
                             FluentIcon as FIF, FluentStyleSheet, InfoBar,
                             MessageBox, MessageBoxBase,
@@ -38,7 +38,7 @@ from app.services import agent_limits
 from app.services.agent_control import ControllerClient, RelayControllerClient
 from app.services.agent_registry import AgentRegistry
 from app.services.remote_monitor import remote_monitor
-from app.services.auth import add_authorized, build_http_url, is_authorized, normalize_host
+from app.services.auth import add_authorized, build_http_url, is_authorized
 from app.services.settings import settings
 from app.ui.disclaimer import AuthDialog
 from app.ui.i18n import L

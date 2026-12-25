@@ -306,12 +306,6 @@ class SplashScreen(QWidget):
         if not self._closed and not self._shimmer_timer.isActive():
             self._shimmer_timer.start(33)
 
-    def set_dark(self, dark: bool):
-        """切换主题（深色/浅色），立即重绘。"""
-        if self._dark != dark:
-            self._dark = dark
-            self._update_pixmap()
-
     def _on_tick(self):
         """每一帧更新流光位置并重绘。"""
         if self._closed or not self.isVisible():
@@ -366,12 +360,6 @@ class SplashScreen(QWidget):
         self._progress = val
 
     _progress_val = Property(float, _get_progress_val, _set_progress_val)
-
-    def show_message(self, text: str):
-        """兼容旧接口：仅更新文字。"""
-        self._status_text = text
-        self._update_pixmap()
-        self.repaint()
 
     def finish_with_window(self, main_window):
         """记录主窗口引用，准备关闭。"""

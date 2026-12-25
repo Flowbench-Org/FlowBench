@@ -12,6 +12,10 @@ import os
 import shutil
 import tempfile
 
+from app.qt_lifetime import register_qt_cleanup
+
+register_qt_cleanup()
+
 _PROFILE = tempfile.mkdtemp(prefix="flowbench-tests-")
 for _name in ("APPDATA", "LOCALAPPDATA"):
     os.environ[_name] = os.path.join(_PROFILE, _name)

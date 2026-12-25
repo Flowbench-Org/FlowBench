@@ -140,12 +140,13 @@ class RustStressJobTests(unittest.TestCase):
             time.sleep(0.02)
         return proc.poll()
 
-    def test_engine_is_reaped_and_stdin_closed_after_a_report(self):
+    def test_engine_is_reaped_and_pipes_closed_after_a_report(self):
         job, started, snaps, reports, done = self._run(GOOD_ENGINE)
         self.assertTrue(started)
         self.assertTrue(done.wait(timeout=10))
         self.assertIsNotNone(self._wait_exit(job.proc), "engine not reaped after report")
         self.assertTrue(job.proc.stdin.closed)
+        self.assertTrue(job.proc.stdout.closed)
 
     def test_snapshot_after_report_is_dropped(self):
         job, started, snaps, reports, done = self._run(LATE_SNAPSHOT_ENGINE)

@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -142,7 +143,7 @@ class DownloadSourceTests(unittest.TestCase):
         entry = {"id": "demo", "file": "demo.py", "sha256": hashlib.sha256(expect).hexdigest()}
         client = market.MarketClient()
         ready, failed, purged = [], [], []
-        client.download_ready.connect(lambda e, path: ready.append(open(path, "rb").read()))
+        client.download_ready.connect(lambda e, path: ready.append(Path(path).read_bytes()))
         client.download_failed.connect(lambda pid, msg: failed.append(msg))
         with patch.object(market, "CDN_PLUGIN_BASE", cdn_base), \
                 patch.object(market, "RAW_PLUGIN_BASE", raw_base), \

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 
@@ -25,7 +26,9 @@ def sync_checksums(root: Path, *, write: bool = False) -> list[str]:
         repo_path = f"marketplace/{path.as_posix()}"
         result = subprocess.run(
             ["git", "show", f":{repo_path}"], cwd=root,
-            capture_output=True, check=False,
+            # Windows can drop empty Git config values from the inherited
+            # environment when a caller restores os.environ after a patch.
+            env=os.environ.copy(), capture_output=True, check=False,
         )
         if result.returncode:
             raise ValueError(f"Cannot read staged {repo_path}; git add the plugin first")

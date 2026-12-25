@@ -436,18 +436,3 @@ def animations_enabled() -> bool:
     except Exception:
         pass
     return True
-
-
-def set_dark_title_bar(hwnd: int, dark: bool) -> None:
-    """Match the native title bar to the window theme (Windows 10 1809+)."""
-    if not IS_WINDOWS:
-        return
-    value = ctypes.c_int(1 if dark else 0)
-    for attribute in (20, 19):   # DWMWA_USE_IMMERSIVE_DARK_MODE (new, old)
-        try:
-            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                    wintypes.HWND(hwnd), attribute, ctypes.byref(value),
-                    ctypes.sizeof(value)) == 0:
-                return
-        except Exception:
-            return

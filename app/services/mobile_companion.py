@@ -912,8 +912,9 @@ class DesktopCompanionBridge:
         try:
             agents = client.list_agents()
         except Exception as exc:
-            self.call_gui(lambda: remote_monitor.set_connection("error", str(exc)))
-            raise CompanionAPIError(502, "agent_channel_error", str(exc)) from exc
+            message = str(exc)
+            self.call_gui(lambda: remote_monitor.set_connection("error", message))
+            raise CompanionAPIError(502, "agent_channel_error", message) from exc
 
         def _apply():
             remote_monitor.set_connection("ok")
@@ -1095,7 +1096,6 @@ class DesktopCompanionBridge:
                 lan = cv._get_lan_ip_simple()
                 lan_addr = f"{lan}:{PORT}"
                 cv._lan_addr = lan_addr
-                cv._pub_addr = ""
                 cv.addrLabel.setText(L(
                     f"局域网地址：{lan_addr}  ← 内网节点连这个",
                     f"LAN address: {lan_addr}  ← for LAN nodes",
@@ -1430,6 +1430,9 @@ class _CompanionHandler(BaseHTTPRequestHandler):
 
             # Every endpoint below requires a valid paired-device Bearer token.
             device = self._authenticate()
+            # Consume even an empty JSON object on commands like pause/stop.
+            # Closing with unread POST data can reset the response on Windows.
+            body = self._read_json_body() if method == "POST" else {}
 
             if method == "POST" and path == "/api/v1/unpair":
                 svc.revoke_device(device["device_id"])
@@ -1466,7 +1469,6 @@ class _CompanionHandler(BaseHTTPRequestHandler):
             # Control endpoints below respect mobile_allow_control
             if method == "POST" and path == "/api/v1/stress/start":
                 self._require_control()
-                body = self._read_json_body()
                 self._send_json(200, bridge.start_stress(confirm_high_rate=bool(body.get("confirm_high_rate"))))
                 return
 
@@ -1487,7 +1489,6 @@ class _CompanionHandler(BaseHTTPRequestHandler):
 
             if method == "POST" and path == "/api/v1/agents/start":
                 self._require_control()
-                body = self._read_json_body()
                 self._send_json(200, bridge.start_agents(
                     agent_ids=body.get("agent_ids") or [],
                     confirm_high_rate=bool(body.get("confirm_high_rate")),
@@ -1497,14 +1498,12 @@ class _CompanionHandler(BaseHTTPRequestHandler):
 
             if method == "POST" and path in ("/api/v1/agents/pause", "/api/v1/agents/resume", "/api/v1/agents/stop"):
                 self._require_control()
-                body = self._read_json_body()
                 cmd = path.rsplit("/", 1)[-1]
                 self._send_json(200, bridge.command_agents(body.get("agent_ids") or [], cmd))
                 return
 
             if method == "POST" and path == "/api/v1/collab/host":
                 self._require_control()
-                body = self._read_json_body()
                 raw_max = body.get("max_nodes", 8)
                 try:
                     max_nodes = int(raw_max)
@@ -1518,7 +1517,6 @@ class _CompanionHandler(BaseHTTPRequestHandler):
 
             if method == "POST" and path == "/api/v1/collab/start":
                 self._require_control()
-                body = self._read_json_body()
                 self._send_json(200, bridge.start_collab(
                     confirm_high_rate=bool(body.get("confirm_high_rate")),
                 ))
@@ -1541,13 +1539,11 @@ class _CompanionHandler(BaseHTTPRequestHandler):
 
             if method == "POST" and path == "/api/v1/gui/navigate":
                 self._require_control()
-                body = self._read_json_body()
                 self._send_json(200, bridge.navigate(str(body.get("page") or "")))
                 return
 
             if method == "POST" and path == "/api/v1/system/shutdown":
                 self._require_control()
-                body = self._read_json_body()
                 raw_delay = body.get("delay_seconds", 10)
                 try:
                     delay_val = int(raw_delay)

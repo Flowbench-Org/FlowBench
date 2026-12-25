@@ -102,9 +102,6 @@ class FakePlatform:
     def default_install_dir(self):
         return self.root / "Programs" / "FlowBench"
 
-    def set_dark_title_bar(self, hwnd, dark):
-        pass
-
 
 class PayloadTests(unittest.TestCase):
     def setUp(self):

@@ -99,6 +99,8 @@ def uninstall(install_dir: Path, quiet: bool, parent_pid: int = 0, ui=message,
 def run_window(install_dir: Path, parent_pid: int = 0) -> int:
     """Show the Fluent uninstall window; returns 0 once FlowBench is removed."""
     try:
+        from app.qt_lifetime import register_qt_cleanup
+        register_qt_cleanup()
         from PySide6.QtGui import QColor
         from PySide6.QtWidgets import QApplication
         from qfluentwidgets import Theme, setTheme, setThemeColor

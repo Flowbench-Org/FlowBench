@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("APPDATA", os.path.join(tempfile.gettempdir(), "FlowBench-ui-polish-tests"))
 
 from PySide6.QtCore import QAbstractAnimation, QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPalette
+from PySide6.QtGui import QImage, QPainter, QPalette
 from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import Theme, setTheme
 
@@ -96,8 +96,8 @@ class UiPolishTests(unittest.TestCase):
         expected = {
             "Ctrl+1": window.dashboard, "Ctrl+2": window.stress,
             "Ctrl+3": window.collab, "Ctrl+4": window.agentView,
-            "Ctrl+5": window.monitor, "Ctrl+6": window.market,
-            "Ctrl+,": window.settingsView,
+            "Ctrl+5": window.monitor, "Ctrl+6": window.mobileView,
+            "Ctrl+7": window.market, "Ctrl+,": window.settingsView,
         }
         shortcuts = {s.key().toString(): s for s in window._page_shortcuts}
         self.assertEqual(set(shortcuts), set(expected))
@@ -384,21 +384,16 @@ class ChartZoomTests(unittest.TestCase):
 class ReportDurationTests(unittest.TestCase):
     def test_duration_excludes_waiting_for_in_flight_requests(self):
         """A request still blocked at the planned end must not stretch the test."""
-        import socket
-        import threading
         from app.services.stress import StressEngine
+        from tests.loopback import LoopbackServer, silent
 
-        server = socket.socket()
-        server.bind(("127.0.0.1", 0))
-        server.listen(8)
-        accepted = []
-        threading.Thread(target=lambda: accepted.append(server.accept()), daemon=True).start()
+        server = LoopbackServer(silent)
         engine = StressEngine()
         reports = []
         engine.report_ready.connect(reports.append, Qt.DirectConnection)
         try:
             self.assertTrue(engine.start({
-                "target": "127.0.0.1", "port": server.getsockname()[1], "protocol": "TCP",
+                "target": "127.0.0.1", "port": server.port, "protocol": "TCP",
                 "threads": 1, "rate": 100, "duration": 1, "packet_size": 8,
                 "timeout": 5000}))   # the server never answers: recv() blocks 5 s
             import time
