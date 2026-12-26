@@ -293,8 +293,26 @@ _add("Анимация страниц", "页面动画", "Page animations")
 _add("Включить переходы страниц и последовательное появление элементов", "启用页面切换和控件依次浮现效果", "Enable page transitions and staggered control reveals")
 _add("Сворачивать в трей при закрытии", "关闭时最小化到托盘", "Minimize to tray on close")
 _add("При закрытии окна приложение останется в системном трее", "关闭窗口时程序将驻留系统托盘", "Keep app running in system tray when closing window")
+_add("Запускать при входе в систему", "开机自启动", "Launch at startup")
+_add("Автоматически запускать FlowBench при входе в систему (если включено сворачивание в трей — тихий запуск в трей)", "登录系统时自动启动 FlowBench（开启托盘驻留时将静默启动到托盘）", "Automatically launch FlowBench on system sign-in (starts silently in tray when minimize-to-tray is enabled)")
+_add("Автозапуск при входе в систему включён", "已开启开机自启动", "Launch at startup enabled")
+_add("Автозапуск при входе в систему отключён", "已关闭开机自启动", "Launch at startup disabled")
 _add("Автоматически проверять обновления при запуске", "启动时自动检查更新", "Auto-check for updates on launch")
 _add("Показывать уведомление о новой версии", "发现新版本时弹窗提示", "Show notification when new version is available")
+_add("Зеркало для материкового Китая", "中国大陆镜像", "Mainland China mirror")
+_add("Использовать зеркало Gitee (https://gitee.com/flowbench-org/flowbench) для проверки обновлений и загрузки плагинов", "优先使用 Gitee 镜像（https://gitee.com/flowbench-org/flowbench）检查更新与下载插件", "Prefer the Gitee mirror (https://gitee.com/flowbench-org/flowbench) for update checks and marketplace plugins")
+_add("Зеркало для материкового Китая (Gitee) включено", "已开启中国大陆镜像（Gitee）", "Mainland China mirror (Gitee) enabled")
+_add("Зеркало для материкового Китая отключено; возврат к GitHub", "已关闭中国大陆镜像，已切回 GitHub", "Mainland China mirror disabled; switched back to GitHub")
+_add("На зеркале Gitee еще не опубликовано ни одного релиза. Откройте страницу релизов или отключите зеркало для материкового Китая.", "Gitee 镜像暂未发布发行版，请前往发布页查看或关闭中国大陆镜像。", "No release has been published on the Gitee mirror yet. Open the release page or disable the Mainland China mirror.")
+_add("Статистика установок недоступна на зеркале для материкового Китая; сортировка по дате", "中国大陆镜像暂不支持安装统计，按上架时间排列", "Install stats are unavailable on the Mainland China mirror; newest first")
+_add("Зеркало Gitee не предоставляет статистику загрузок по файлам; популярные запросы отсортированы по дате публикации.", "Gitee 镜像不提供单文件下载统计，热门搜索将按插件上架时间排列。", "The Gitee mirror does not provide per-file download statistics; popular searches are sorted by release date.")
+_add("Зеркало Gitee временно ограничило частоту запросов. Попробуйте позже или откройте страницу релизов.", "Gitee 镜像暂时限制了查询次数，请过一会儿再试，或者打开发布页查看。", "Gitee mirror is limiting requests for now. Try again later, or open the release page.")
+_add("Не удалось подключиться к зеркалу Gitee. Проверьте настройки сети.", "连不上 Gitee 镜像，请检查网络设置。", "Could not reach the Gitee mirror. Check your network settings.")
+_add("Зеркало Gitee вернуло неожиданный ответ. Попробуйте позже.", "Gitee 镜像返回了意外的结果，请稍后再试。", "Gitee mirror sent an unexpected reply. Try again later.")
+_add("Нажмите «Обновить», чтобы открыть страницу релизов Gitee в браузере.", "点“去更新”将在浏览器中打开 Gitee 发布页下载安装包。", "Click Update to open the Gitee Releases page in your browser.")
+_add("Подключение к зеркалу Gitee…", "正在连接 Gitee 镜像…", "Connecting to Gitee mirror…")
+_add("Не удалось подключиться к зеркалу Gitee, или загрузка была прервана.", "无法连接 Gitee 镜像，或者下载中途断开了。", "Could not reach the Gitee mirror, or the download was interrupted.")
+_add("Зеркало Gitee сейчас не может предоставить этот файл.", "Gitee 镜像暂时无法提供这个文件。", "Gitee mirror could not provide the file right now.")
 _add("Автоматически (система)", "跟随系统", "Auto (system)", "System")
 _add("Упрощенный китайский", "简体中文", "Simplified Chinese")
 _add("Язык интерфейса", "界面语言", "Language")
@@ -336,6 +354,13 @@ _add("Исходный код", "源码运行", "Source")
 _add("Конфиденциальность: токены, авторизованные/тестовые цели, данные плагинов, история поиска и абсолютные пути исключены.", "隐私：已排除令牌、授权目标、测试目标、插件私有数据、搜索历史和本机绝对路径。", "Privacy: tokens, authorized/test targets, private plugin data, search history and absolute local paths are excluded.")
 _add("Обезличенная диагностическая сводка скопирована в буфер обмена.", "脱敏诊断摘要已复制到剪贴板。", "The redacted diagnostic summary was copied to the clipboard.")
 _add("Сохранить не удалось", "保存失败", "Save Failed")
+_add("Не удалось открыть", "打开失败", "Open Failed")
+_add("Движок нагрузки: ", "压测引擎：", "Load engine: ")
+_add("Зеркало для материкового Китая: ", "中国大陆镜像：", "Mainland China mirror: ")
+_add("Потоки", "并发线程", "Threads")
+_add("Предельная скорость", "速率上限", "Rate limit")
+_add("Размер пакета", "报文大小", "Packet size")
+_add("Тайм-аут", "超时", "Timeout")
 _add("Неизвестно", "未知", "Unknown")
 _add("Да", "是", "Yes")
 _add("Нет", "否", "No")
@@ -574,6 +599,9 @@ _EXTRA_FRAGMENTS = {
     "公共 MQTT 中继": "публичный ретранслятор MQTT",
     "公共中继": "публичный ретранслятор",
     "新增授权目标: ": "Добавлена авторизованная цель: ",
+    "，与 Gitee 镜像最新版本一致。": ", совпадает с последней версией на зеркале Gitee.",
+    "Gitee 镜像：": "Зеркало Gitee: ",
+    "无法更新开机自启动设置：": "Не удалось обновить параметр автозапуска: ",
     "移除授权目标: ": "Авторизованная цель удалена: ",
     "授权目标保存失败: ": "Не удалось сохранить авторизованную цель: ",
     "授权目标移除保存失败: ": "Не удалось удалить авторизованную цель: ",

@@ -76,6 +76,7 @@ class UiModeTests(unittest.TestCase):
             "theme_color": "#5B5FC7",
             "animations_enabled": False,
             "minimize_to_tray": False,
+            "china_mirror": False,
             "stress_form": {},
             "authorized": [],
             "github_token": "",
@@ -343,3 +344,55 @@ class UiModeTests(unittest.TestCase):
                     open_url.reset_mock()
                     view.authorCard.clicked.emit()
                     open_url.assert_called_once_with(QUrl(AUTHOR_URL))
+
+    def test_session_language_lock_prevents_mid_session_mixing(self):
+        from app.ui.i18n import lock_session_language, unlock_session_language
+
+        settings._data["language"] = "zh-CN"
+        lock_session_language()
+        try:
+            self.assertEqual(current_lang(), "zh-CN")
+            self.assertEqual(L("设置", "Settings"), "设置")
+            settings._data["language"] = "en-US"
+            self.assertEqual(current_lang(), "zh-CN")
+            self.assertEqual(L("设置", "Settings"), "设置")
+        finally:
+            unlock_session_language()
+        self.assertEqual(current_lang(), "en-US")
+        self.assertEqual(L("设置", "Settings"), "Settings")
+
+    def test_mobile_qr_error_keeps_dark_legible_text_in_dark_mode(self):
+        with self.window_for("zh-CN", Theme.DARK) as window:
+            mv = window.mobileView
+            fake_mgr = SimpleNamespace(
+                running=True,
+                port=18765,
+                last_error="",
+                service=SimpleNamespace(
+                    get_pairing_info=lambda preferred_ip="": {
+                        "code": "ABCD-2345",
+                        "expires_at": 9999999999,
+                        "remaining_seconds": 300,
+                        "hosts": [],
+                        "port": 18765,
+                        "qr_text": "bad-qr",
+                    }
+                ),
+            )
+            window._mobile_manager = fake_mgr
+            with patch("app.ui.mobile_view.render_qr_qimage", side_effect=RuntimeError("boom")):
+                mv.refresh_qr()
+            self.assertEqual(mv.qrLabel.text(), "boom")
+            self.assertIn("#C42B1C", mv.qrLabel.styleSheet())
+
+    def test_settings_diagnostic_summary_and_open_dir_error_handling(self):
+        with self.window_for("zh-CN", Theme.LIGHT) as window:
+            view = window.settingsView
+            summary = view._diagnostic_summary()
+            self.assertIn("压测引擎：", summary)
+            self.assertIn("中国大陆镜像：", summary)
+            self.assertEqual(view._setting_display_name("launch_at_startup"), "开机自启动")
+            with patch("os.startfile", side_effect=OSError("no shell"), create=True), \
+                    patch("app.ui.settings_view.InfoBar.error") as err_bar:
+                view._open_dir()
+            err_bar.assert_called_once()

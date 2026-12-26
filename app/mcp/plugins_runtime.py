@@ -26,6 +26,12 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from app.services.logger import log
+from app.services.mirror import (
+    GITEE_INDEX_API,
+    GITEE_INDEX_RAW,
+    GITEE_RAW_PLUGIN_BASE,
+    use_china_mirror,
+)
 from app.services.settings import settings
 from app.services.version import APP_VERSION
 from app.ui.i18n import L, current_lang
@@ -134,12 +140,26 @@ def is_safe_market_file(value: Any) -> bool:
     return not any(part in ("", ".", "..") for part in parts)
 
 
-def plugin_download_urls(file_value: str) -> List[str]:
+def active_index_sources(mirror: Optional[bool] = None) -> List[Tuple[str, str]]:
+    is_mirror = use_china_mirror() if mirror is None else bool(mirror)
+    if is_mirror:
+        return [
+            (GITEE_INDEX_RAW, "raw"),
+            (GITEE_INDEX_API, "gitee_api"),
+            *INDEX_SOURCES,
+        ]
+    return list(INDEX_SOURCES)
+
+
+def plugin_download_urls(file_value: str, *, mirror: Optional[bool] = None) -> List[str]:
     v = str(file_value or "").strip()
     if not is_safe_market_file(v):
         raise ValueError(f"Unsafe marketplace plugin file path or URL: {file_value!r}")
     if v.startswith("https://"):
         return [v]
+    is_mirror = use_china_mirror() if mirror is None else bool(mirror)
+    if is_mirror:
+        return [GITEE_RAW_PLUGIN_BASE + v, CDN_PLUGIN_BASE + v, RAW_PLUGIN_BASE + v]
     return [CDN_PLUGIN_BASE + v, RAW_PLUGIN_BASE + v]
 
 
@@ -585,10 +605,10 @@ def parse_market_index(data: Any) -> Optional[List[Dict[str, Any]]]:
 
 
 def fetch_marketplace_index(use_cache_only: bool = False) -> Tuple[List[Dict[str, Any]], bool]:
-    """Return ``(entries, from_cache)`` from GitHub API / raw / local cache."""
+    """Return ``(entries, from_cache)`` from Gitee/GitHub API / raw / local cache."""
     if not use_cache_only:
         token = str(settings.github_token or "").strip()
-        for url, kind in INDEX_SOURCES:
+        for url, kind in active_index_sources():
             try:
                 headers = {"Cache-Control": "no-cache"}
                 target_url = url
@@ -600,6 +620,13 @@ def fetch_marketplace_index(use_cache_only: bool = False) -> Tuple[List[Dict[str
                     if status == 401 and token:
                         headers.pop("Authorization", None)
                         status, raw = _http_get_bytes(target_url, headers=headers)
+                    if status >= 400:
+                        continue
+                    payload = json.loads(raw.decode("utf-8"))
+                    text = base64.b64decode(payload["content"]).decode("utf-8")
+                elif kind == "gitee_api":
+                    headers["Accept"] = "application/json"
+                    status, raw = _http_get_bytes(target_url, headers=headers)
                     if status >= 400:
                         continue
                     payload = json.loads(raw.decode("utf-8"))
@@ -634,6 +661,8 @@ def fetch_marketplace_index(use_cache_only: bool = False) -> Tuple[List[Dict[str
 
 def fetch_marketplace_install_counts(refresh: bool = False) -> Dict[str, int]:
     """Return 30-day jsDelivr install counts per repository plugin file."""
+    if use_china_mirror():
+        return {}
     saved_counts: Optional[Dict[str, int]] = None
     saved_fetched = 0.0
     try:

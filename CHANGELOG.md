@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.2.22] - 2026-12-26
+
+### Added
+
+- **Launch at Startup (`app/services/autostart.py`, `app/ui/settings_view.py`, `main.py`)**: Added a cross-platform **Launch at startup** toggle in Settings (Windows `HKCU\...\Run` with Task Manager `StartupApproved` sync, Linux XDG autostart, macOS LaunchAgents), silent tray launch via `--autostart` when minimize-to-tray is enabled, and automatic registry cleanup in the uninstaller (`flowbench_installer/`).
+- **Mainland China Mirror (`app/services/mirror.py`, `app/services/updater.py`, `app/services/market.py`, `app/ui/settings_view.py`)**: Added a **Mainland China mirror** toggle pointing to `https://gitee.com/flowbench-org/flowbench` (and `flowbench-android` for the companion link) for Gitee Releases update checks and marketplace index/plugin downloads, skipping jsDelivr install statistics while mirror mode is active.
+
+### Fixed
+
+- **Collaborative Testing Auto-Leave (`app/services/collab.py`, `app/ui/collab_view.py`, `app/ui/main_window.py`, `app/mcp/collab_runtime.py`)**: Properly shut down TCP client sockets (`close` notification + `SHUT_RDWR`), add MQTT Last Will (`room_closed` / `leave`) and clean exit teardown, emit `CollabClient.disconnected`, and automatically restore the Join/Leave UI when the host closes or disconnects.
+- **Session Language Consistency & Localized Validation (`app/ui/i18n.py`, `main.py`, `app/ui/settings_view.py`, `app/ui/collab_view.py`)**: Lock the active UI language for the running session on startup so switching language in Settings no longer mixes Chinese and English before restart; localize setting/parameter names in save-failure and remote-config error messages; include load engine and Mainland China mirror status in the diagnostic summary; safely handle errors when opening the log folder.
+- **Dark/Light Theme Polish (`app/ui/mobile_view.py`, `app/ui/agent_view.py`)**: Keep QR error text dark and legible on the solid-white QR plate in dark mode, and repaint `AgentRow` immediately on theme and accent color changes.
+
+### Changed
+
+- Updated `marketplace/japanese.py` and `marketplace/russian.py` translations and added regression coverage in `tests/test_collab_auto_leave.py`, `tests/test_autostart.py`, and `tests/test_china_mirror.py`.
+
 ## [1.2.21] - 2026-12-21
 
 ### Added

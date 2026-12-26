@@ -252,6 +252,20 @@ def claim_instance():
     return None, instance_lock, local_server
 
 
+def _should_start_minimized_to_tray(argv=None) -> bool:
+    """Return True when launched via OS autostart and configured to live in tray."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    if "--autostart" not in args or "--page" in args:
+        return False
+    from PySide6.QtWidgets import QSystemTrayIcon
+    from app.services.settings import settings
+    return (
+        bool(settings.minimize_to_tray)
+        and bool(settings.disclaimer_accepted)
+        and QSystemTrayIcon.isSystemTrayAvailable()
+    )
+
+
 def main():
     # AUMID 必须在创建任何窗口之前设置，否则 Win10/11 会静默丢掉托盘气泡。
     _set_app_user_model_id()
@@ -276,10 +290,13 @@ def main():
     app._single_instance_lock = instance_lock
     app._single_instance_server = local_server
 
-    splash = create_splash()  # 这是双击后用户看到的第一样东西
+    start_in_tray = _should_start_minimized_to_tray()
+    splash = None if start_in_tray else create_splash()  # 正常双击启动时第一时间显示启动画面
 
     # 便捷函数：设置进度 + 双语状态文字（立即刷新画面，不卡死在 0%）
     def step(percent, zh, en):
+        if splash is None:
+            return
         from app.ui.i18n import L
         splash.set_progress(percent, L(zh, en))
 
@@ -291,7 +308,8 @@ def main():
         step(25, "加载主题与样式...", "Loading theme & styles...")
         from qfluentwidgets import Theme, setTheme, setThemeColor, FluentTranslator
         from app.services.settings import settings
-        from app.ui.i18n import current_lang
+        from app.ui.i18n import current_lang, lock_session_language
+        lock_session_language()
         setTheme(Theme.DARK if settings.theme == "dark" else Theme.LIGHT)
         # Apply the accent after the theme: qfluentwidgets may rebuild its global
         # stylesheet during setTheme and otherwise reset the saved accent color.
@@ -337,7 +355,8 @@ def main():
                 win.switchTo(target)
 
         step(100, "准备就绪", "Ready")
-        splash.finish_with_window(win)
+        if splash is not None:
+            splash.finish_with_window(win)
 
         def post_startup():
             """主窗口显示后的处理。"""
@@ -364,14 +383,17 @@ def main():
             # pass while its first show event is still being handled can crash the
             # process before the splash has finished.  The normal window manager
             # activation is sufficient once the splash closes.
-            splash.finish_splash()
+            if splash is not None:
+                splash.finish_splash()
             app.setQuitOnLastWindowClosed(True)
             local_server.set_ready()
             QTimer.singleShot(250, post_startup)
 
         def start_background_services():
+            from app.services import autostart
             from app.services.monitor import monitor
             from app.services.logger import log
+            autostart.sync_if_enabled(bool(settings.launch_at_startup))
             monitor.start()
             if hasattr(win, "start_embedded_mcp_if_enabled"):
                 win.start_embedded_mcp_if_enabled()
@@ -386,11 +408,18 @@ def main():
             except Exception:
                 pass
 
-        # 短暂停留在 100% 后平滑切换到主窗口
-        QTimer.singleShot(120, complete_startup)
-        # Let qframelesswindow finish its first native paint before starting the
-        # psutil worker and companion server.
-        QTimer.singleShot(1200, start_background_services)
+        if start_in_tray:
+            # 开机自启且开启托盘驻留：直接静默启动到系统托盘，不弹出主窗口
+            win._silent_autostart = True
+            win.tray_icon.show()
+            local_server.set_ready()
+            QTimer.singleShot(300, start_background_services)
+        else:
+            # 短暂停留在 100% 后平滑切换到主窗口
+            QTimer.singleShot(120, complete_startup)
+            # Let qframelesswindow finish its first native paint before starting the
+            # psutil worker and companion server.
+            QTimer.singleShot(1200, start_background_services)
         QTimer.singleShot(5000, _auto_update_check)
 
     # 在事件循环内分阶段推进初始化，保持启动画面流光与进度条流畅响应，
@@ -404,7 +433,8 @@ def main():
             stages[index]()
         except Exception as exc:
             startup_state["error"] = exc
-            splash.finish_splash()
+            if splash is not None:
+                splash.finish_splash()
             app.exit(1)
             return
         if index + 1 < len(stages):
@@ -415,6 +445,8 @@ def main():
     code = app.exec()
     win = startup_state["win"]
     if win is not None:
+        if hasattr(win, "_stop_collab"):
+            win._stop_collab()
         if hasattr(win, "stop_embedded_mcp"):
             win.stop_embedded_mcp()
         if hasattr(win, "stop_mobile_companion"):

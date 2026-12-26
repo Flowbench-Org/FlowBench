@@ -171,6 +171,12 @@ class UninstallSession:
                 p.delete_uninstall_entry()
             except Exception as exc:
                 self.warnings.append(("registry", "", str(exc)))
+            delete_autostart = getattr(p, "delete_autostart_entry", None)
+            if callable(delete_autostart):
+                try:
+                    delete_autostart()
+                except Exception as exc:
+                    self.warnings.append(("autostart", "", str(exc)))
         if self.remove_user_data:
             if progress:
                 progress(94, str(self.data_dir))

@@ -334,8 +334,25 @@ class MainWindow(FluentWindow):
             except Exception:
                 pass
 
+    def _stop_collab(self):
+        """Close any active collaborative host or node session cleanly on app exit."""
+        try:
+            from app.services.collab import collab_client, collab_server
+            if (collab_client.connected
+                    or getattr(collab_client, "_sock", None) is not None
+                    or getattr(collab_client, "_mqtt_client", None) is not None):
+                collab_client.leave(wait=True)
+            if (collab_server.active
+                    or getattr(collab_server, "_code", None)
+                    or getattr(collab_server, "_listen_sock", None) is not None
+                    or getattr(collab_server, "_mqtt_client", None) is not None):
+                collab_server.shutdown(wait=True)
+        except Exception:
+            pass
+
     def _quit_app(self):
         """从托盘退出应用。"""
+        self._stop_collab()
         self.stop_embedded_mcp()
         self.stop_mobile_companion()
         self._stop_agent_relay()
@@ -409,6 +426,7 @@ class MainWindow(FluentWindow):
             self.hide()
             QTimer.singleShot(0, self._minimize_to_tray)
         else:
+            self._stop_collab()
             self.stop_embedded_mcp()
             self.stop_mobile_companion()
             self._stop_agent_relay()
@@ -763,6 +781,12 @@ class MainWindow(FluentWindow):
     def showEvent(self, event):
         """窗口首次显示时播放当前页面动画并确保尺寸正确。"""
         super().showEvent(event)
+        if getattr(self, "_silent_autostart", False):
+            self._silent_autostart = False
+            from PySide6.QtWidgets import QApplication
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.setQuitOnLastWindowClosed(True)
         if self._first_show:
             self._first_show = False
             # One delayed correction is enough. Repeated resizes during the

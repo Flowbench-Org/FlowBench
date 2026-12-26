@@ -21,6 +21,10 @@ APP_NAME = "FlowBench"
 APP_USER_MODEL_ID = "FlowBench.App"          # must match main.py
 PUBLISHER = "FlowBench"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FlowBench"
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_APPROVED_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+)
 # Inno Setup builds up to 1.2.7, and the older NetPulse name.
 LEGACY_APP_IDS = (
     "{652A3085-2CA0-4898-B675-C69E34D5AE6D}_is1",
@@ -268,6 +272,21 @@ def delete_uninstall_entry() -> None:
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY)
     except FileNotFoundError:
         pass
+
+
+def delete_autostart_entry() -> None:
+    """Remove FlowBench's per-user Windows login autostart entry if present."""
+    if not IS_WINDOWS:
+        return
+    import winreg
+    for subkey in (AUTOSTART_RUN_KEY, AUTOSTART_APPROVED_KEY):
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.DeleteValue(key, APP_NAME)
+        except OSError:
+            pass
 
 
 def registered_install_dir() -> Optional[Path]:

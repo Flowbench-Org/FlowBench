@@ -33,12 +33,33 @@ def _detect_system_lang() -> str:
     return "zh-CN" if str(name).lower().startswith(("zh", "chinese")) else "en-US"
 
 
-def current_lang() -> str:
-    """解析当前语言：auto 时按系统显示语言检测（中文系统→zh-CN，其余→en-US）。"""
-    lang = settings.language
+_session_lang: str | None = None
+
+
+def _resolve_lang(lang: str) -> str:
     if lang == "auto":
         return _detect_system_lang()
     return lang
+
+
+def lock_session_language(lang: str | None = None) -> str:
+    """冻结当前运行会话的界面语言，避免设置页切换语言后重启前出现中英混杂。"""
+    global _session_lang
+    _session_lang = _resolve_lang(settings.language if lang is None else lang)
+    return _session_lang
+
+
+def unlock_session_language() -> None:
+    """解除会话语言冻结（供单元测试按需动态切换语言）。"""
+    global _session_lang
+    _session_lang = None
+
+
+def current_lang() -> str:
+    """解析当前语言：若已冻结会话语言则沿用之，否则按设置/系统语言解析。"""
+    if _session_lang is not None:
+        return _session_lang
+    return _resolve_lang(settings.language)
 
 
 def L(zh: str, en: str) -> str:

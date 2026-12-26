@@ -281,6 +281,12 @@ class HeadlessCollabHost:
             client_id=f"flowbench_host_{uuid.uuid4().hex[:12]}",
             transport=MQTT_TRANSPORT,
         )
+        code = self._code
+        if code:
+            try:
+                client.will_set(_topic_node(code), json.dumps({"type": "room_closed"}), qos=1)
+            except Exception:
+                pass
 
         def on_connect(active, userdata, flags, reason_code, properties):
             if gen != self._gen:
@@ -352,7 +358,7 @@ class HeadlessCollabHost:
         client.on_message = on_message
         client.on_disconnect = on_disconnect
         try:
-            client.connect(MQTT_BROKER, MQTT_PORT, 60)
+            client.connect(MQTT_BROKER, MQTT_PORT, 20)
             client.loop_start()
             self._mqtt_client = client
         except Exception as exc:
@@ -455,6 +461,10 @@ class HeadlessCollabHost:
         for v in sessions:
             try:
                 v["sock"].sendall(b'{"type":"close"}\n')
+            except OSError:
+                pass
+            try:
+                v["sock"].shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             try:
@@ -593,6 +603,14 @@ class HeadlessCollabNode:
             client_id=f"flowbench_node_{uuid.uuid4().hex[:12]}",
             transport=MQTT_TRANSPORT,
         )
+        try:
+            client.will_set(
+                _topic_host(code),
+                json.dumps({"type": "leave", "node_id": node_id}),
+                qos=1,
+            )
+        except Exception:
+            pass
 
         def on_connect(active, userdata, flags, reason_code, properties):
             if reason_code == 0:
@@ -646,7 +664,7 @@ class HeadlessCollabNode:
         client.on_message = on_message
         client.on_disconnect = on_disconnect
         try:
-            client.connect(MQTT_BROKER, MQTT_PORT, 60)
+            client.connect(MQTT_BROKER, MQTT_PORT, 20)
             client.loop_start()
             self._mqtt_client = client
         except Exception as exc:
@@ -674,7 +692,10 @@ class HeadlessCollabNode:
                     try:
                         sock.sendall((payload + "\n").encode("utf-8"))
                     except OSError:
-                        pass
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
 
     def leave(self, notify: bool = True) -> None:
         with self._lock:
@@ -709,6 +730,10 @@ class HeadlessCollabNode:
             try:
                 if notify:
                     sock.sendall(b'{"type":"leave"}\n')
+            except OSError:
+                pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             try:

@@ -94,8 +94,8 @@ def _parse_host_port(host_str, default_port=PORT):
     return host_str, default_port
 
 
-def _enable_tcp_keepalive(sock, idle_sec=60, interval_sec=30, count=3):
-    """启用 TCP keepalive，防止空闲连接被网络设备断开。"""
+def _enable_tcp_keepalive(sock, idle_sec=15, interval_sec=5, count=3):
+    """启用 TCP keepalive，防止空闲连接被网络设备断开，并及时感知对端异常掉线。"""
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         # Windows 和 Linux/macOS 的 TCP keepalive 选项
@@ -206,7 +206,7 @@ class CollabServer(QObject):
                 return [(v["name"], dict(v["stats"]) if v["stats"] else None)
                         for v in self._sessions.values()]
 
-    def shutdown(self):
+    def shutdown(self, wait: bool = False):
         """关闭所有连接和监听。"""
         self._gen += 1  # 使残留的MQTT后台线程全部失效
         self.active = False
@@ -217,6 +217,7 @@ class CollabServer(QObject):
         old_client = self._mqtt_client
         old_code = self._code
         self._mqtt_client = None
+        cleanup_thread = None
         if old_client is not None:
             self._mqtt_cleanup_done.clear()
             def _async_cleanup():
@@ -240,25 +241,42 @@ class CollabServer(QObject):
                         pass
                 finally:
                     self._mqtt_cleanup_done.set()
-            threading.Thread(target=_async_cleanup, daemon=True).start()
+            cleanup_thread = threading.Thread(target=_async_cleanup, daemon=True)
+            cleanup_thread.start()
         self._code = None
         # TCP 直连
-        if self._listen_sock:
+        listen_sock = self._listen_sock
+        self._listen_sock = None
+        if listen_sock:
             try:
-                self._listen_sock.close()
+                listen_sock.close()
             except OSError:
                 pass
-            self._listen_sock = None
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            had_relay_nodes = bool(self._relay_nodes)
+            self._relay_nodes.clear()
         for v in sessions:
+            sock = v["sock"]
             try:
-                v["sock"].close()
+                sock.sendall(b'{"type":"close"}\n')
             except OSError:
                 pass
-        with self._lock:
-            self._relay_nodes.clear()
+            # _client_loop 持有 makefile() 引用，单靠 close() 不会立刻关闭底层 socket；
+            # 先 shutdown(SHUT_RDWR) 立刻唤醒读循环并向对端发送 FIN。
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if sessions or had_relay_nodes:
+            self.nodes_changed.emit()
+        if wait and cleanup_thread is not None:
+            cleanup_thread.join(timeout=1.0)
 
     def relay_addr_display(self):
         return L("公共 MQTT 中继 (broker.hivemq.com)",
@@ -283,7 +301,8 @@ class CollabServer(QObject):
                 s.settimeout(1.0)
                 self._listen_sock = s
                 self.active = True
-                threading.Thread(target=self._accept_loop, daemon=True).start()
+                gen = self._gen
+                threading.Thread(target=self._accept_loop, args=(gen, s), daemon=True).start()
                 return True
             except OSError as e:
                 last_err = e
@@ -295,11 +314,13 @@ class CollabServer(QObject):
         self.log_msg.emit(L(f"监听失败: {last_err}", f"Listen failed: {last_err}"))
         return False
 
-    def _accept_loop(self):
+    def _accept_loop(self, gen=None, listen_sock=None):
         while self.active and not self._relay_mode:
+            if gen is not None and gen != self._gen:
+                break
             # 取局部引用：shutdown 期间 _listen_sock 可能被置 None，避免 NoneType.accept 崩线程
-            sock = self._listen_sock
-            if sock is None:
+            sock = listen_sock if listen_sock is not None else self._listen_sock
+            if sock is None or (listen_sock is not None and self._listen_sock is not listen_sock):
                 break
             try:
                 conn, addr = sock.accept()
@@ -307,10 +328,10 @@ class CollabServer(QObject):
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._client_loop, args=(conn, addr), daemon=True).start()
+            threading.Thread(target=self._client_loop, args=(conn, addr, gen), daemon=True).start()
 
-    def _client_loop(self, conn, addr):
-        conn.settimeout(600)
+    def _client_loop(self, conn, addr, gen=None):
+        conn.settimeout(None)
         _enable_tcp_keepalive(conn)
         sid = f"{addr[0]}:{addr[1]}"
         f = conn.makefile("r", encoding="utf-8")
@@ -320,10 +341,13 @@ class CollabServer(QObject):
                     msg = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 t = msg.get("type")
                 if t == "join":
                     with self._lock:
-                        ok = (msg.get("code") == self._code and self.invite_valid
+                        ok = ((gen is None or gen == self._gen)
+                              and msg.get("code") == self._code and self.invite_valid
                               and len(self._sessions) < self._max_nodes)
                         if ok:
                             self._sessions[sid] = {"sock": conn, "name": msg.get("name") or sid, "stats": None}
@@ -358,6 +382,10 @@ class CollabServer(QObject):
                 self.log_msg.emit(L(f"节点 {node['name']} 已断开", f"Node {node['name']} disconnected"))
             self.nodes_changed.emit()
             try:
+                f.close()
+            except Exception:
+                pass
+            try:
                 conn.close()
             except OSError:
                 pass
@@ -382,6 +410,10 @@ class CollabServer(QObject):
         if gen != self._gen:
             return
 
+        code = self._code
+        if not code:
+            return
+
         client_id = f"flowbench_host_{uuid.uuid4().hex[:12]}"
         # 局部变量持有client：仅当代数校验通过（连接成功且未被新一次生成/关闭取代）才提交到 self._mqtt_client
         client = mqtt.Client(
@@ -389,6 +421,11 @@ class CollabServer(QObject):
             client_id=client_id,
             transport=MQTT_TRANSPORT
         )
+        # 遗嘱消息：主控异常崩溃或掉线时，由中继服务器自动广播房间关闭，节点可及时自动退出
+        try:
+            client.will_set(_topic_node(code), json.dumps({"type": "room_closed"}), qos=1)
+        except Exception:
+            pass
 
         def on_connect(client, userdata, flags, reason_code, properties):
             if gen != self._gen:
@@ -396,10 +433,10 @@ class CollabServer(QObject):
             if reason_code == 0:
                 self._relay_connected = True
                 self.active = True
-                client.subscribe(_topic_host(self._code), qos=1)
+                client.subscribe(_topic_host(code), qos=1)
                 relay_addr = self.relay_addr_display()
-                self.log_msg.emit(L(f"中继模式已就绪，邀请码 {self._code}（通过 {relay_addr}）",
-                                    f"Relay ready, invite code {self._code} (via {relay_addr})"))
+                self.log_msg.emit(L(f"中继模式已就绪，邀请码 {code}（通过 {relay_addr}）",
+                                    f"Relay ready, invite code {code} (via {relay_addr})"))
                 self.relay_status_changed.emit(True)
                 self.nodes_changed.emit()
             else:
@@ -421,19 +458,19 @@ class CollabServer(QObject):
                 name = (data.get("name") or node_id)[:32]
                 with self._lock:
                     if not self.invite_valid:
-                        client.publish(_topic_node(self._code), json.dumps({
+                        client.publish(_topic_node(code), json.dumps({
                             "type": "error", "to": node_id, "code": "code_expired"
                         }), qos=1)
                         return
                     if len(self._relay_nodes) >= self._max_nodes:
                         # 房间已满，发送错误代码
-                        client.publish(_topic_node(self._code), json.dumps({
+                        client.publish(_topic_node(code), json.dumps({
                             "type": "error", "to": node_id, "code": "room_full"
                         }), qos=1)
                         return
                     self._relay_nodes[node_id] = {"name": name, "stats": None}
                 # 通知节点加入成功
-                client.publish(_topic_node(self._code), json.dumps({
+                client.publish(_topic_node(code), json.dumps({
                     "type": "joined", "to": node_id, "node_id": node_id
                 }), qos=1)
                 self.log_msg.emit(L(f"节点 {name} 已加入", f"Node {name} joined"))
@@ -469,7 +506,7 @@ class CollabServer(QObject):
         client.on_disconnect = on_disconnect
 
         try:
-            client.connect(MQTT_BROKER, MQTT_PORT, 60)
+            client.connect(MQTT_BROKER, MQTT_PORT, 20)
             # connect 阻塞期间用户可能已再次切换模式：代数失效则自清理退出，
             # 不启动网络线程、不提交到实例（避免与 shutdown 的清理线程并发启停 paho 线程导致崩溃）
             if gen != self._gen:
@@ -501,9 +538,12 @@ class CollabClient(QObject):
     status_msg = Signal(str)
     start_requested = Signal(dict)
     stop_requested = Signal()
+    disconnected = Signal(str)  # 远端断开/关闭房间时的原因，通知 UI 自动退出
 
     def __init__(self):
         super().__init__()
+        self._lock = threading.Lock()
+        self._gen = 0
         # TCP 直连
         self._sock = None
         self.connected = False
@@ -521,6 +561,7 @@ class CollabClient(QObject):
 
     def join(self, host: str, code: str, name: str, use_relay: bool = False):
         """加入协同测试。"""
+        self.leave()
         try:
             if use_relay:
                 return self._join_relay(code, name)
@@ -533,21 +574,44 @@ class CollabClient(QObject):
         """TCP 直连模式加入。"""
         host_clean, port = _parse_host_port(host, PORT)
         s = _connect_tcp(host_clean, port, timeout=8)
-        s.sendall((json.dumps({"type": "join", "code": code.strip().upper(), "name": name}) + "\n").encode("utf-8"))
-        s.settimeout(10)
-        f = s.makefile("r", encoding="utf-8")
-        line = f.readline()
-        resp = json.loads(line) if line else {}
-        if resp.get("type") != "joined":
-            s.close()
-            return False, L("邀请码无效或已满员", "Invalid code or room full")
-        # 加入成功：设置较长的读超时（10分钟），并启用 TCP keepalive 防止空闲断开
-        s.settimeout(600)
-        _enable_tcp_keepalive(s)
-        self._sock = s
-        self.connected = True
-        self._relay_mode = False
-        threading.Thread(target=self._read_tcp_loop, args=(s, f), daemon=True).start()
+        f = None
+        try:
+            s.sendall((json.dumps({"type": "join", "code": code.strip().upper(), "name": name}) + "\n").encode("utf-8"))
+            s.settimeout(10)
+            f = s.makefile("r", encoding="utf-8")
+            line = f.readline()
+            resp = json.loads(line) if line else {}
+            if not isinstance(resp, dict) or resp.get("type") != "joined":
+                try:
+                    f.close()
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                return False, L("邀请码无效或已满员", "Invalid code or room full")
+            # 加入成功：阻塞读配合 TCP keepalive，避免健康空闲连接 10 分钟误断，同时及时感知对端掉线
+            s.settimeout(None)
+            _enable_tcp_keepalive(s)
+            with self._lock:
+                self._gen += 1
+                gen = self._gen
+                self._sock = s
+                self.connected = True
+                self._relay_mode = False
+        except Exception:
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            try:
+                s.close()
+            except OSError:
+                pass
+            raise
+        threading.Thread(target=self._read_tcp_loop, args=(s, f, gen), daemon=True).start()
         return True, L("已加入", "Joined")
 
     def _join_relay(self, code: str, name: str):
@@ -562,51 +626,79 @@ class CollabClient(QObject):
         self._mqtt_cleanup_done.wait(timeout=3.0)
 
         code = code.strip().upper()
-        self._relay_code = code
-        self._relay_name = name
-        self._relay_node_id = uuid.uuid4().hex[:12]
-        self._relay_mode = True
-        self._join_result = None
-        self._join_event = threading.Event()
+        node_id = uuid.uuid4().hex[:12]
+        join_event = threading.Event()
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._relay_code = code
+            self._relay_name = name
+            self._relay_node_id = node_id
+            self._relay_mode = True
+            self._relay_connected = False
+            self._join_result = None
+            self._join_event = join_event
 
         client_id = f"flowbench_node_{uuid.uuid4().hex[:12]}"
-        self._mqtt_client = mqtt.Client(
+        client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=client_id,
             transport=MQTT_TRANSPORT
         )
+        # 遗嘱消息：节点异常掉线时，由中继服务器自动通知主控移除节点
+        try:
+            client.will_set(
+                _topic_host(code),
+                json.dumps({"type": "leave", "node_id": node_id}),
+                qos=1,
+            )
+        except Exception:
+            pass
 
-        def on_connect(client, userdata, flags, reason_code, properties):
+        def on_connect(active, userdata, flags, reason_code, properties):
+            with self._lock:
+                if gen != self._gen:
+                    return
             if reason_code == 0:
-                client.subscribe(_topic_node(code), qos=1)
+                active.subscribe(_topic_node(code), qos=1)
                 # 发送加入请求
-                client.publish(_topic_host(code), json.dumps({
+                active.publish(_topic_host(code), json.dumps({
                     "type": "join",
                     "code": code,
                     "name": name,
-                    "node_id": self._relay_node_id
+                    "node_id": node_id
                 }), qos=1)
             else:
-                self._join_result = (False, L(f"连接失败: {reason_code}", f"Connection failed: {reason_code}"))
-                self._join_event.set()
+                with self._lock:
+                    if gen == self._gen:
+                        self._join_result = (False, L(f"连接失败: {reason_code}", f"Connection failed: {reason_code}"))
+                join_event.set()
 
-        def on_message(client, userdata, msg):
+        def on_message(active, userdata, msg):
+            with self._lock:
+                if gen != self._gen:
+                    return
             try:
                 data = json.loads(msg.payload.decode())
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return
+            if not isinstance(data, dict):
+                return
 
             to = data.get("to")
             # 如果消息指定了接收者，只处理发给自己的
-            if to is not None and to != self._relay_node_id:
+            if to is not None and to != node_id:
                 return
 
             mtype = data.get("type")
             if mtype == "joined":
-                self._relay_connected = True
-                self.connected = True
-                self._join_result = (True, L("已加入（中继模式）", "Joined (relay mode)"))
-                self._join_event.set()
+                with self._lock:
+                    if gen != self._gen:
+                        return
+                    self._relay_connected = True
+                    self.connected = True
+                    self._join_result = (True, L("已加入（中继模式）", "Joined (relay mode)"))
+                join_event.set()
                 self.status_msg.emit(L("已加入（公共中继模式）", "Joined (public relay mode)"))
             elif mtype == "error":
                 err_code = data.get("code", "")
@@ -616,60 +708,109 @@ class CollabClient(QObject):
                     "invalid_code": L("邀请码无效", "Invalid invite code"),
                 }
                 err = err_map.get(err_code, L("加入失败", "Join failed"))
-                self._join_result = (False, err)
-                self._join_event.set()
+                with self._lock:
+                    if gen != self._gen:
+                        return
+                    self._gen += 1
+                    self._join_result = (False, err)
+                join_event.set()
                 self.status_msg.emit(L(f"加入失败: {err}", f"Join failed: {err}"))
-                self._cleanup_relay()
-            elif mtype == "start" and self._relay_connected:
-                self.start_requested.emit(data.get("config") or {})
-            elif mtype == "stop" and self._relay_connected:
-                self.stop_requested.emit()
-            elif mtype == "room_closed" and self._relay_connected:
-                self.status_msg.emit(L("主控已关闭房间", "Host closed the room"))
-                self._cleanup_relay()
+                self._cleanup_relay(notify=False)
+            elif mtype == "start":
+                if self._relay_connected:
+                    self.start_requested.emit(data.get("config") or {})
+            elif mtype == "stop":
+                if self._relay_connected:
+                    self.stop_requested.emit()
+            elif mtype in ("room_closed", "close"):
+                reason = L("主控已关闭房间", "Host closed the room")
+                should_notify = False
+                with self._lock:
+                    if gen == self._gen and self._relay_connected:
+                        self._gen += 1
+                        should_notify = True
+                if should_notify:
+                    self._cleanup_relay(notify=False)
+                    self.status_msg.emit(reason)
+                    self.disconnected.emit(reason)
 
-        def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
-            if self._relay_connected:
-                self.status_msg.emit(L("与中继服务器断开连接", "Disconnected from relay server"))
-            self._relay_connected = False
-            self.connected = False
+        def on_disconnect(active, userdata, disconnect_flags, reason_code, properties):
+            reason = L("与中继服务器断开连接", "Disconnected from relay server")
+            should_notify = False
+            with self._lock:
+                if gen != self._gen:
+                    return
+                if self._relay_connected:
+                    self._gen += 1
+                    should_notify = True
+                elif not join_event.is_set():
+                    self._gen += 1
+                    self._join_result = (False, reason)
+                    join_event.set()
+            if should_notify:
+                self._cleanup_relay(notify=False)
+                self.status_msg.emit(reason)
+                self.disconnected.emit(reason)
 
-        self._mqtt_client.on_connect = on_connect
-        self._mqtt_client.on_message = on_message
-        self._mqtt_client.on_disconnect = on_disconnect
+        client.on_connect = on_connect
+        client.on_message = on_message
+        client.on_disconnect = on_disconnect
 
         try:
-            self._mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
-            self._mqtt_client.loop_start()
+            client.connect(MQTT_BROKER, MQTT_PORT, 20)
+            with self._lock:
+                if gen != self._gen:
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        pass
+                    return False, L("加入失败", "Join failed")
+                self._mqtt_client = client
+            client.loop_start()
         except Exception as e:
-            self._cleanup_relay()
+            with self._lock:
+                if gen == self._gen:
+                    self._gen += 1
+            self._cleanup_relay(notify=False)
             return False, L(f"连接失败: {e}", f"Connection failed: {e}")
 
         # 等待加入结果（最多 10 秒）
-        if self._join_event.wait(timeout=10):
-            ok, msg = self._join_result
+        if join_event.wait(timeout=10):
+            res = self._join_result
+            ok, msg = res if res is not None else (False, L("加入失败", "Join failed"))
             if ok:
                 return True, msg
             else:
-                self._cleanup_relay()
+                with self._lock:
+                    if gen == self._gen:
+                        self._gen += 1
+                self._cleanup_relay(notify=False)
                 return False, msg
         else:
-            self._cleanup_relay()
+            with self._lock:
+                if gen == self._gen:
+                    self._gen += 1
+            self._cleanup_relay(notify=False)
             return False, L("连接超时", "Connection timeout")
 
-    def _cleanup_relay(self):
-        self._relay_connected = False
-        self.connected = False
-        client = self._mqtt_client
-        code = self._relay_code
-        node_id = self._relay_node_id
-        self._mqtt_client = None
+    def _cleanup_relay(self, notify: bool = True, wait: bool = False):
+        with self._lock:
+            self._relay_connected = False
+            self.connected = False
+            client = self._mqtt_client
+            code = self._relay_code
+            node_id = self._relay_node_id
+            self._mqtt_client = None
+            self._relay_code = None
+            self._relay_node_id = None
+            self._relay_name = None
+            self._relay_mode = False
         if client:
             self._mqtt_cleanup_done.clear()
             def _async_client_cleanup():
                 try:
                     try:
-                        if code and node_id:
+                        if notify and code and node_id:
                             client.publish(_topic_host(code), json.dumps({
                                 "type": "leave",
                                 "node_id": node_id
@@ -688,72 +829,109 @@ class CollabClient(QObject):
                         pass
                 finally:
                     self._mqtt_cleanup_done.set()
-            threading.Thread(target=_async_client_cleanup, daemon=True).start()
-        self._relay_code = None
-        self._relay_node_id = None
-        self._relay_name = None
-        self._relay_mode = False
+            t = threading.Thread(target=_async_client_cleanup, daemon=True)
+            t.start()
+            if wait:
+                t.join(timeout=1.0)
 
-    def _read_tcp_loop(self, sock, f):
+    def _read_tcp_loop(self, sock, f, gen=None):
         """TCP 直连模式读取消息。"""
+        reason = L("与主控断开连接", "Disconnected from host")
         try:
             for line in f:
                 try:
                     msg = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 t = msg.get("type")
                 if t == "start":
                     self.start_requested.emit(msg.get("config") or {})
                 elif t == "stop":
                     self.stop_requested.emit()
-                elif t == "close":
+                elif t in ("close", "room_closed"):
+                    reason = L("主控已关闭房间", "Host closed the room")
                     break
                 elif t == "error":
                     err = msg.get("msg", "unknown_error")
                     err_map = {
                         "invalid_code_or_full": L("邀请码无效或房间已满", "Invalid code or room full"),
                     }
-                    self.status_msg.emit(L(f"连接被拒绝: {err_map.get(err, err)}",
-                                           f"Connection rejected: {err_map.get(err, err)}"))
+                    reason = L(f"连接被拒绝: {err_map.get(err, err)}",
+                               f"Connection rejected: {err_map.get(err, err)}")
                     break
         except OSError:
             pass
         finally:
-            self.connected = False
-            self.status_msg.emit(L("与主控断开连接", "Disconnected from host"))
+            should_notify = False
+            with self._lock:
+                if (gen is None or self._gen == gen) and self._sock is sock:
+                    self._gen += 1
+                    self.connected = False
+                    self._sock = None
+                    should_notify = True
+            try:
+                f.close()
+            except Exception:
+                pass
             try:
                 sock.close()
             except OSError:
                 pass
+            if should_notify:
+                self.status_msg.emit(reason)
+                self.disconnected.emit(reason)
 
     def send_stats(self, stats: dict):
         """上报压测统计数据给主控。"""
-        msg_json = json.dumps({"type": "stats", "stats": stats, "node_id": self._relay_node_id})
-        if self._relay_mode and self._mqtt_client and self._relay_connected:
+        with self._lock:
+            is_relay = self._relay_mode
+            mqtt_client = self._mqtt_client
+            relay_connected = self._relay_connected
+            relay_code = self._relay_code
+            relay_node_id = self._relay_node_id
+            sock = self._sock
+            connected = self.connected
+        msg_json = json.dumps({"type": "stats", "stats": stats, "node_id": relay_node_id})
+        if is_relay and mqtt_client and relay_connected and relay_code:
             try:
-                self._mqtt_client.publish(_topic_host(self._relay_code), msg_json, qos=1)
+                mqtt_client.publish(_topic_host(relay_code), msg_json, qos=1)
             except Exception:
                 pass
-        elif self._sock and self.connected:
+        elif sock and connected:
             try:
-                self._sock.sendall((msg_json + "\n").encode("utf-8"))
+                sock.sendall((msg_json + "\n").encode("utf-8"))
             except OSError:
-                pass
-
-    def leave(self):
-        """退出协同。"""
-        if self._relay_mode:
-            self._cleanup_relay()
-        else:
-            if self._sock:
+                # 写失败说明链路已断，立刻关闭读取通道以触发 _read_tcp_loop 退出并通知 UI
                 try:
-                    self._sock.sendall((json.dumps({"type": "leave"}) + "\n").encode("utf-8"))
-                    self._sock.close()
+                    sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                self._sock = None
-        self.connected = False
+
+    def leave(self, wait: bool = False):
+        """退出协同。"""
+        with self._lock:
+            self._gen += 1
+            was_relay = self._relay_mode
+            sock = self._sock
+            self._sock = None
+            self.connected = False
+        if was_relay:
+            self._cleanup_relay(notify=True, wait=wait)
+        elif sock is not None:
+            try:
+                sock.sendall((json.dumps({"type": "leave"}) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 collab_server = CollabServer()

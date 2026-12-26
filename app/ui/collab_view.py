@@ -221,9 +221,11 @@ class CollabView(ScrollArea):
         collab_client.status_msg.connect(self._client_log)
         collab_client.start_requested.connect(self._on_remote_start)
         collab_client.stop_requested.connect(self._on_remote_stop)
+        collab_client.disconnected.connect(self._on_client_disconnected)
         engine.snapshot.connect(self._on_local_snapshot)
         engine.report_ready.connect(self._on_remote_report)
         engine.started.connect(self._on_remote_engine_started)
+        self._joined = False
         self._startup_busy = False   # 远程启动时的等待遮罩标记
         self._startup_busy_serial = 0
         self._remote_start_config = None  # 延迟启动时暂存配置
@@ -549,6 +551,15 @@ class CollabView(ScrollArea):
             self._join_result_ready.emit(ok, msg, code)
         threading.Thread(target=_do_join, daemon=True).start()
 
+    def _reset_client_ui(self):
+        """将节点加入区恢复到未加入状态。"""
+        self._joined = False
+        self.joinBtn.setEnabled(True)
+        self.leaveBtn.setEnabled(False)
+        self.connCombo.setEnabled(True)
+        self._remote_start_config = None
+        self._hide_startup_busy()
+
     def _on_join_result(self, ok: bool, msg: str, code: str):
         """加入操作完成后在主线程回调"""
         # 隐藏加载遮罩
@@ -557,20 +568,39 @@ class CollabView(ScrollArea):
             win.hide_busy()
 
         if ok:
+            if not collab_client.connected:
+                # 刚连上主控就立即断开时，避免把界面错误锁在已加入状态
+                self._reset_client_ui()
+                return
+            self._joined = True
             self.leaveBtn.setEnabled(True)
             self.connCombo.setEnabled(False)
             self._client_log(L(f"已加入，邀请码 {code}", f"Joined with code {code}"))
             log.info(L(f"加入协同: code={code}", f"Joined collab: code={code}"))
         else:
-            self.joinBtn.setEnabled(True)
+            self._reset_client_ui()
             InfoBar.error(L("加入失败", "Join failed"), msg, parent=self.window())
 
     def _leave(self):
         collab_client.leave()
-        self.joinBtn.setEnabled(True)
-        self.leaveBtn.setEnabled(False)
-        self.connCombo.setEnabled(True)
+        self._reset_client_ui()
         self._client_log(L("已退出", "Left"))
+
+    def _on_client_disconnected(self, reason: str = ""):
+        """主控关闭房间或连接断开时自动退出协同并恢复界面状态。"""
+        was_joined = self._joined or self.leaveBtn.isEnabled()
+        self._reset_client_ui()
+        if not was_joined:
+            return
+        detail = reason or L("与主控断开连接", "Disconnected from host")
+        log.info(detail)
+        win = self.window()
+        if win is not None and win.isVisible():
+            InfoBar.warning(
+                L("已退出", "Left"),
+                detail,
+                parent=win,
+            )
 
     def _on_remote_start(self, config):
         """收到主控开始指令：主控已完成目标授权，节点端直接填充配置并启动。"""
@@ -643,19 +673,29 @@ class CollabView(ScrollArea):
         if not isinstance(config, dict):
             raise TypeError(L("主控配置必须是对象", "Host configuration must be an object"))
 
+        param_labels = {
+            "port": L("端口", "Port"),
+            "threads": L("并发线程", "Threads"),
+            "duration": L("持续时间", "Duration"),
+            "rate": L("速率上限", "Rate limit"),
+            "packet_size": L("报文大小", "Packet size"),
+            "timeout": L("超时", "Timeout"),
+        }
+
         def bounded_int(name, default, minimum, maximum):
+            label = param_labels.get(name, name)
             value = config.get(name, default)
             if isinstance(value, bool):
-                raise ValueError(L(f"参数 {name} 不是有效整数",
-                                   f"Parameter {name} is not a valid integer"))
+                raise ValueError(L(f"参数 {label} 不是有效整数",
+                                   f"Parameter {label} is not a valid integer"))
             try:
                 value = int(value)
             except (TypeError, ValueError):
-                raise ValueError(L(f"参数 {name} 不是有效整数",
-                                   f"Parameter {name} is not a valid integer")) from None
+                raise ValueError(L(f"参数 {label} 不是有效整数",
+                                   f"Parameter {label} is not a valid integer")) from None
             if not minimum <= value <= maximum:
-                raise ValueError(L(f"参数 {name} 超出允许范围 {minimum}–{maximum}",
-                                   f"Parameter {name} is outside the allowed range {minimum}–{maximum}"))
+                raise ValueError(L(f"参数 {label} 超出允许范围 {minimum}–{maximum}",
+                                   f"Parameter {label} is outside the allowed range {minimum}–{maximum}"))
             return value
 
         proto = str(config.get("protocol", "HTTP")).strip().upper()
@@ -810,9 +850,11 @@ class CollabView(ScrollArea):
             self.inviteValidHint.setText("")
             self.inviteValidHint.hide()
 
-        # 节点侧：如果已连接，上报当前统计
+        # 节点侧：如果已连接，上报当前统计；若底层已断开但界面仍停留在已加入状态，兜底自动退出
         if collab_client.connected:
             collab_client.send_stats(self._local_stats)
+        elif self._joined:
+            self._on_client_disconnected(L("与主控断开连接", "Disconnected from host"))
 
         # 主控侧：只要房间处于活跃状态就刷新（邀请码过期只阻止新节点加入，不影响已连接节点）
         if collab_server.active:

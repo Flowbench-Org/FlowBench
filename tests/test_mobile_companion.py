@@ -111,6 +111,7 @@ class QRCodeTests(unittest.TestCase):
         saved = copy.deepcopy(settings._data)
         settings.set("mobile_enabled", False)
         settings.set("mobile_port", free_port)
+        settings.set("mobile_preferred_ip", "")
         settings.set("animations_enabled", False)
         settings.set("minimize_to_tray", False)
         win = MainWindow()
@@ -143,6 +144,8 @@ class QRCodeTests(unittest.TestCase):
             arr = np.frombuffer(grab.constBits(), np.uint8).reshape((h, w, 4))
             gray = cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
             decoded, _pts, _ = cv2.QRCodeDetector().detectAndDecode(gray)
+            if not decoded and hasattr(cv2, "QRCodeDetectorAruco"):
+                decoded, _pts, _ = cv2.QRCodeDetectorAruco().detectAndDecode(gray)
             self.assertEqual(decoded, mv._current_pairing["qr_text"])
         finally:
             win.stop_mobile_companion()

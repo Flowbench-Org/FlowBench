@@ -56,6 +56,16 @@ def _file(name, total):
 
 
 class InstallCountTests(unittest.TestCase):
+    def setUp(self):
+        self._saved_china_mirror = settings._data.get("china_mirror")
+        settings._data["china_mirror"] = False
+
+    def tearDown(self):
+        if self._saved_china_mirror is None:
+            settings._data.pop("china_mirror", None)
+        else:
+            settings._data["china_mirror"] = self._saved_china_mirror
+
     def test_counts_are_summed_over_commits_and_tags(self):
         stats = _FakeStats(
             [_version("a" * 40, 30), _version("1.2.11", 5, "version"), _version("b" * 40, 0),
@@ -128,6 +138,16 @@ class _FileHandler(BaseHTTPRequestHandler):
 
 
 class DownloadSourceTests(unittest.TestCase):
+    def setUp(self):
+        self._saved_china_mirror = settings._data.get("china_mirror")
+        settings._data["china_mirror"] = False
+
+    def tearDown(self):
+        if self._saved_china_mirror is None:
+            settings._data.pop("china_mirror", None)
+        else:
+            settings._data["china_mirror"] = self._saved_china_mirror
+
     def serve(self, body, status=200):
         handler = type("H", (_FileHandler,), {"body": body, "status": status})
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -190,6 +210,7 @@ class PopularSearchPanelTests(unittest.TestCase):
         from app.ui import market_view
         self.saved = copy.deepcopy(settings._data)
         settings._data["language"] = "zh-CN"
+        settings._data["china_mirror"] = False
         settings._data["plugin_market_search_history"] = []
         patches = [patch.object(market.MarketClient, "fetch_index"),
                    patch.object(market.MarketClient, "fetch_install_counts")]

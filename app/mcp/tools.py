@@ -996,7 +996,7 @@ def _register_tools(server: MCPServer, c: FlowBenchController) -> None:
         "update_settings",
         "Validate and update safe FlowBench preferences (theme, theme_color, language, animations_enabled, "
         "default_threads, default_timeout_ms, default_rate, default_duration, default_packet_size, "
-        "minimize_to_tray, auto_check_updates, engine, mcp_enabled, mcp_host, mcp_port).",
+        "minimize_to_tray, auto_check_updates, china_mirror, engine, mcp_enabled, mcp_host, mcp_port).",
         {
             "type": "object",
             "properties": {

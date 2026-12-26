@@ -812,6 +812,8 @@ class MobileCompanionView(ScrollArea):
             except Exception as exc:
                 self.qrLabel.setPixmap(QPixmap())
                 self.qrLabel.setWordWrap(True)
+                # qrFrame stays solid white in both themes; keep error text dark and legible.
+                self.qrLabel.setStyleSheet("color: #C42B1C; font-size: 12px; background: transparent;")
                 self.qrLabel.setText(str(exc))
 
     def refresh_devices(self):

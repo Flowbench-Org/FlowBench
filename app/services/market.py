@@ -21,6 +21,12 @@ import requests
 from PySide6.QtCore import QObject, Signal
 
 from app.services.logger import log
+from app.services.mirror import (
+    GITEE_INDEX_API,
+    GITEE_INDEX_RAW,
+    GITEE_RAW_PLUGIN_BASE,
+    use_china_mirror,
+)
 from app.services.plugins import plugins_dir
 from app.services.updater import _ver_tuple
 
@@ -104,21 +110,34 @@ def is_valid_market_plugin_id(value) -> bool:
     return type(value) is str and bool(_MARKET_PLUGIN_ID_RE.fullmatch(value))
 
 
+def active_index_sources(mirror: bool = None) -> list:
+    """返回当前生效的市场索引拉取源顺序（开启中国大陆镜像时优先 Gitee）。"""
+    is_mirror = use_china_mirror() if mirror is None else bool(mirror)
+    if is_mirror:
+        return [
+            (GITEE_INDEX_RAW, "raw"),
+            (GITEE_INDEX_API, "gitee_api"),
+            *INDEX_SOURCES,
+        ]
+    return list(INDEX_SOURCES)
+
+
 def _fetch_index_raw(url: str, kind: str):
-    """拉取并解析索引，返回 dict；失败抛异常。kind: api | raw。"""
+    """拉取并解析索引，返回 dict；失败抛异常。kind: api | gitee_api | raw。"""
     headers = {"User-Agent": "FlowBench", "Cache-Control": "no-cache"}
     settings_obj = None
     token = ""
     # Authenticated API requests avoid GitHub's low anonymous rate limit when
     # the user has already authorized publishing from this installation. The
-    # raw CDN endpoint must stay anonymous: an expired OAuth token makes raw
-    # requests return 401 and incorrectly forces the UI into offline-cache mode.
-    try:
-        from app.services.settings import settings
-        settings_obj = settings
-        token = str(settings.github_token or "").strip()
-    except Exception:
-        pass
+    # raw CDN and Gitee endpoints must stay anonymous: never leak a GitHub token
+    # to third-party hosts or send expired tokens to raw endpoints.
+    if kind == "api":
+        try:
+            from app.services.settings import settings
+            settings_obj = settings
+            token = str(settings.github_token or "").strip()
+        except Exception:
+            pass
     if kind == "api":
         request_headers = {**headers, "Accept": "application/vnd.github+json"}
         if token:
@@ -135,6 +154,12 @@ def _fetch_index_raw(url: str, kind: str):
                     pass
             request_headers.pop("Authorization", None)
             r = requests.get(url, timeout=_TIMEOUT, headers=request_headers)
+        r.raise_for_status()
+        import base64
+        payload = r.json()
+        text = base64.b64decode(payload["content"]).decode("utf-8")
+    elif kind == "gitee_api":
+        r = requests.get(url, timeout=_TIMEOUT, headers={**headers, "Accept": "application/json"})
         r.raise_for_status()
         import base64
         payload = r.json()
@@ -161,15 +186,23 @@ def _stats_file() -> str:
     return os.path.join(os.path.dirname(plugins_dir()), "market_stats.json")
 
 
-def plugin_download_urls(file_value: str) -> list:
+def plugin_download_urls(file_value: str, *, mirror: bool = None) -> list:
     """Where to download a plugin file from, in order.
 
     A plugin kept in the repository comes through jsDelivr, which counts the
-    download, with GitHub itself as the fallback; a publisher's own URL is
-    used as it is.
+    download, with GitHub itself as the fallback; when the Mainland China
+    mirror is enabled, Gitee raw comes first with jsDelivr and GitHub as
+    fallbacks. A publisher's own URL is used as it is.
     """
     if file_value.startswith(("http://", "https://")):
         return [file_value]
+    is_mirror = use_china_mirror() if mirror is None else bool(mirror)
+    if is_mirror:
+        return [
+            GITEE_RAW_PLUGIN_BASE + file_value,
+            CDN_PLUGIN_BASE + file_value,
+            RAW_PLUGIN_BASE + file_value,
+        ]
     return [CDN_PLUGIN_BASE + file_value, RAW_PLUGIN_BASE + file_value]
 
 
@@ -272,7 +305,7 @@ class MarketClient(QObject):
 
     def _fetch_work(self):
         last_err = ""
-        for url, kind in INDEX_SOURCES:
+        for url, kind in active_index_sources():
             try:
                 data = _fetch_index_raw(url, kind)
                 entries = self._parse_index(data)
@@ -326,7 +359,10 @@ class MarketClient(QObject):
 
     # ---------- 安装次数（热门搜索） ----------
     def fetch_install_counts(self):
-        """Emit recent install counts: saved ones while fresh, else from jsDelivr."""
+        """Emit recent install counts: empty in China mirror mode, else saved or from jsDelivr."""
+        if use_china_mirror():
+            self.install_counts_ready.emit({})
+            return
         counts, fetched = load_install_counts()
         if counts is not None and 0 <= time.time() - fetched < STATS_MAX_AGE:
             self.install_counts_ready.emit(counts)

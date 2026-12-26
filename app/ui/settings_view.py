@@ -10,7 +10,9 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, ColorDialog, ComboBox, Info
                             SwitchButton, setTheme, setThemeColor, Theme, IconWidget,
                             FluentIcon, isDarkTheme, qconfig)
 
+from app.services import autostart
 from app.services.logger import log
+from app.services.mirror import GITEE_ANDROID_URL
 from app.services.settings import settings
 from app.services.updater import APP_VERSION, format_version_tag, version_badge_stylesheet
 from app.ui.disclaimer import DisclaimerDialog
@@ -313,6 +315,15 @@ class SettingsView(ScrollArea):
                 self.traySwitch, "minimize_to_tray", v))
         al.addWidget(SettingRow(L("关闭时最小化到托盘", "Minimize to tray on close"),
                                 L("关闭窗口时程序将驻留系统托盘", "Keep app running in system tray when closing window"), self.traySwitch, appear))
+        self.autoStartSwitch = SwitchButton()
+        self.autoStartSwitch.setEnabled(autostart.is_supported())
+        self.autoStartSwitch.setChecked(self._read_autostart_state())
+        self.autoStartSwitch.checkedChanged.connect(self._autostart_changed)
+        al.addWidget(SettingRow(
+            L("开机自启动", "Launch at startup"),
+            L("登录系统时自动启动 FlowBench（开启托盘驻留时将静默启动到托盘）",
+              "Automatically launch FlowBench on system sign-in (starts silently in tray when minimize-to-tray is enabled)"),
+            self.autoStartSwitch, appear))
         self.autoUpdateSwitch = SwitchButton()
         self.autoUpdateSwitch.setChecked(settings.auto_check_updates)
         self.autoUpdateSwitch.checkedChanged.connect(
@@ -320,6 +331,14 @@ class SettingsView(ScrollArea):
                 self.autoUpdateSwitch, "auto_check_updates", v))
         al.addWidget(SettingRow(L("启动时自动检查更新", "Auto-check for updates on launch"),
                                 L("发现新版本时弹窗提示", "Show notification when new version is available"), self.autoUpdateSwitch, appear))
+        self.chinaMirrorSwitch = SwitchButton()
+        self.chinaMirrorSwitch.setChecked(bool(settings.china_mirror))
+        self.chinaMirrorSwitch.checkedChanged.connect(self._china_mirror_changed)
+        al.addWidget(SettingRow(
+            L("中国大陆镜像", "Mainland China mirror"),
+            L("优先使用 Gitee 镜像（https://gitee.com/flowbench-org/flowbench）检查更新与下载插件",
+              "Prefer the Gitee mirror (https://gitee.com/flowbench-org/flowbench) for update checks and marketplace plugins"),
+            self.chinaMirrorSwitch, appear))
         self.langCombo = ComboBox()
         self.langCombo.addItems([
             L("跟随系统", "Auto (system)"),
@@ -559,8 +578,7 @@ class SettingsView(ScrollArea):
 
         # 安卓伴侣应用下载（可点击卡片，整个区域跳转）
         self.androidAppCard = ClickableCard(self.view)
-        self.androidAppCard.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(ANDROID_APP_URL)))
+        self.androidAppCard.clicked.connect(self._open_android_app_url)
         anl = QHBoxLayout(self.androidAppCard)
         anl.setContentsMargins(20, 16, 20, 16)
         anl.setSpacing(12)
@@ -575,12 +593,10 @@ class SettingsView(ScrollArea):
         android_name_font.setPointSize(12)
         android_name.setFont(android_name_font)
         android_col.addWidget(android_name)
-        android_gh_label = CaptionLabel(
-            L(f"GitHub 仓库：{ANDROID_APP_URL}",
-              f"GitHub Repository: {ANDROID_APP_URL}"),
-            self.androidAppCard)
-        android_gh_label.setWordWrap(True)
-        android_col.addWidget(android_gh_label)
+        self.androidRepoLabel = CaptionLabel("", self.androidAppCard)
+        self.androidRepoLabel.setWordWrap(True)
+        android_col.addWidget(self.androidRepoLabel)
+        self._refresh_android_repo_label()
         anl.addLayout(android_col, 1)
         # 右侧：链接图标（自动适配主题色）
         self.androidLinkIcon = IconWidget(FluentIcon.LINK, self.androidAppCard)
@@ -667,11 +683,30 @@ class SettingsView(ScrollArea):
         run_check(parent=self.window(), manual=True, on_finished=_done)
         QTimer.singleShot(10000, self, _done)
 
+    @staticmethod
+    def _setting_display_name(setting_name: str) -> str:
+        return {
+            "minimize_to_tray": L("关闭时最小化到托盘", "Minimize to tray on close"),
+            "launch_at_startup": L("开机自启动", "Launch at startup"),
+            "auto_check_updates": L("启动时自动检查更新", "Auto-check for updates on launch"),
+            "china_mirror": L("中国大陆镜像", "Mainland China mirror"),
+            "engine": L("引擎选择", "Engine"),
+            "default_threads": L("默认并发线程", "Default concurrency"),
+            "default_timeout_ms": L("超时(ms)", "Timeout (ms)"),
+            "default_rate": L("默认速率上限(QPS)", "Default rate cap"),
+            "default_duration": L("默认持续时间(秒)", "Default duration (s)"),
+            "default_packet_size": L("默认报文大小(字节)", "Default packet size (bytes)"),
+            "mcp_enabled": L("启用内置 HTTP MCP 服务器", "Enable built-in HTTP MCP server"),
+            "mcp_port": L("监听端口", "Listen port"),
+            "mcp_token": L("访问令牌（可选）", "Access token (optional)"),
+        }.get(setting_name, setting_name)
+
     def _show_preference_save_error(self, setting_name):
+        label = self._setting_display_name(setting_name)
         InfoBar.error(
             L("保存失败", "Save Failed"),
-            L(f"无法保存设置：{setting_name}：{settings.last_error}",
-              f"Could not save setting {setting_name}: {settings.last_error}"),
+            L(f"无法保存设置：{label}：{settings.last_error}",
+              f"Could not save setting {label}: {settings.last_error}"),
             parent=self.window(), duration=5000)
 
     def _save_bool_setting(self, control, name, value):
@@ -720,8 +755,102 @@ class SettingsView(ScrollArea):
                      "Native engine not found; HTTP/HTTPS tests use the Python engine.")
         self.engineStatus.setText(text)
 
+    def _read_autostart_state(self) -> bool:
+        """读取系统实际的开机自启状态，不支持时回退到配置值。"""
+        if autostart.is_supported():
+            return bool(autostart.is_enabled())
+        return bool(settings.launch_at_startup)
+
+    def _refresh_autostart_switch(self):
+        """同步开关显示与系统实际状态，不触发写回信号。"""
+        supported = autostart.is_supported()
+        self.autoStartSwitch.setEnabled(supported)
+        state = self._read_autostart_state()
+        was_blocked = self.autoStartSwitch.blockSignals(True)
+        self.autoStartSwitch.setChecked(state)
+        self.autoStartSwitch.blockSignals(was_blocked)
+
+    def _autostart_changed(self, checked):
+        enabled = bool(checked)
+        ok, err = autostart.set_enabled(enabled)
+        if not ok:
+            self._refresh_autostart_switch()
+            InfoBar.error(
+                L("保存失败", "Save Failed"),
+                L(f"无法更新开机自启动设置：{err}",
+                  f"Could not update startup setting: {err}"),
+                parent=self.window(), duration=5000)
+            return
+        if not settings.set("launch_at_startup", enabled):
+            autostart.set_enabled(not enabled)
+            self._refresh_autostart_switch()
+            self._show_preference_save_error("launch_at_startup")
+            return
+        if enabled:
+            log.info(L("已开启开机自启动", "Launch at startup enabled"))
+            InfoBar.success(
+                L("已保存", "Saved"),
+                L("已开启开机自启动", "Launch at startup enabled"),
+                parent=self.window(), duration=3000)
+        else:
+            log.info(L("已关闭开机自启动", "Launch at startup disabled"))
+            InfoBar.info(
+                L("已保存", "Saved"),
+                L("已关闭开机自启动", "Launch at startup disabled"),
+                parent=self.window(), duration=3000)
+
+    def _active_android_app_url(self) -> str:
+        return GITEE_ANDROID_URL if bool(settings.china_mirror) else ANDROID_APP_URL
+
+    def _refresh_android_repo_label(self):
+        if bool(settings.china_mirror):
+            self.androidRepoLabel.setText(
+                L(f"Gitee 镜像：{GITEE_ANDROID_URL}",
+                  f"Gitee Mirror: {GITEE_ANDROID_URL}")
+            )
+        else:
+            self.androidRepoLabel.setText(
+                L(f"GitHub 仓库：{ANDROID_APP_URL}",
+                  f"GitHub Repository: {ANDROID_APP_URL}")
+            )
+
+    def _open_android_app_url(self):
+        QDesktopServices.openUrl(QUrl(self._active_android_app_url()))
+
+    def _sync_market_mirror_mode(self):
+        win = self.window()
+        market_view = getattr(win, "market", None) if win is not None and win is not self else None
+        market_page = getattr(market_view, "marketPage", None) if market_view is not None else None
+        sync = getattr(market_page, "sync_mirror_mode", None)
+        if callable(sync):
+            sync()
+
+    def _china_mirror_changed(self, checked):
+        enabled = bool(checked)
+        if not settings.set("china_mirror", enabled):
+            was_blocked = self.chinaMirrorSwitch.blockSignals(True)
+            self.chinaMirrorSwitch.setChecked(bool(settings.china_mirror))
+            self.chinaMirrorSwitch.blockSignals(was_blocked)
+            self._show_preference_save_error("china_mirror")
+            return
+        self._refresh_android_repo_label()
+        self._sync_market_mirror_mode()
+        if enabled:
+            log.info(L("已开启中国大陆镜像（Gitee）", "Mainland China mirror (Gitee) enabled"))
+            InfoBar.success(
+                L("已保存", "Saved"),
+                L("已开启中国大陆镜像（Gitee）", "Mainland China mirror (Gitee) enabled"),
+                parent=self.window(), duration=3000)
+        else:
+            log.info(L("已关闭中国大陆镜像，已切回 GitHub", "Mainland China mirror disabled; switched back to GitHub"))
+            InfoBar.info(
+                L("已保存", "Saved"),
+                L("已关闭中国大陆镜像，已切回 GitHub", "Mainland China mirror disabled; switched back to GitHub"),
+                parent=self.window(), duration=3000)
+
     def showEvent(self, event):
         super().showEvent(event)
+        self._refresh_autostart_switch()
         self._refresh_engine_status()   # the engine may have been built meanwhile
         self._refresh_mcp_status()
 
@@ -935,6 +1064,7 @@ class SettingsView(ScrollArea):
              bool(settings.animations_enabled)),
             (self.traySwitch, "setChecked", bool(settings.minimize_to_tray)),
             (self.autoUpdateSwitch, "setChecked", bool(settings.auto_check_updates)),
+            (self.chinaMirrorSwitch, "setChecked", bool(settings.china_mirror)),
             (self.langCombo, "setCurrentIndex",
              {"auto": 0, "zh-CN": 1, "en-US": 2}.get(settings.language, 0)),
             (self.threadSpin, "setValue", int(settings.default_threads)),
@@ -952,6 +1082,9 @@ class SettingsView(ScrollArea):
             getattr(control, setter)(value)
             control.blockSignals(was_blocked)
         self.colorPicker._refresh()
+        self._refresh_autostart_switch()
+        self._refresh_android_repo_label()
+        self._sync_market_mirror_mode()
         self._refresh_engine_status()
         self._refresh_mcp_status()
 
@@ -1143,6 +1276,8 @@ class SettingsView(ScrollArea):
             + f"{safe['default_duration']} s / {safe['default_packet_size']} B",
             L("最小化到托盘 / 自动更新：", "Tray minimize / auto update: ")
             + f"{yes_no(safe['minimize_to_tray'])} / {yes_no(safe['auto_check_updates'])}",
+            L("压测引擎：", "Load engine: ") + safe["engine"],
+            L("中国大陆镜像：", "Mainland China mirror: ") + yes_no(safe["china_mirror"]),
             L("设置目录可写：", "Settings directory writable: ") + yes_no(settings_writable),
             L("审计日志：", "Audit log: ")
             + (L(f"可用（{log_size} 字节）", f"Available ({log_size} bytes)")
@@ -1195,4 +1330,13 @@ class SettingsView(ScrollArea):
 
     def _open_dir(self):
         import os
-        os.startfile(os.path.dirname(log.file_path))
+        folder = os.path.dirname(log.file_path)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if hasattr(os, "startfile"):
+                os.startfile(folder)
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        except Exception as e:
+            InfoBar.error(L("打开失败", "Open Failed"), str(e),
+                          parent=self.window(), duration=5000)

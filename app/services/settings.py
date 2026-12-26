@@ -28,6 +28,7 @@ class AppSettings:
         "default_packet_size",
         "minimize_to_tray",
         "auto_check_updates",
+        "china_mirror",
         "engine",
     )
 
@@ -56,7 +57,9 @@ class AppSettings:
         "stress_form": {},            # 上次压测表单：{target, port, protocol, threads, rate, dur, dur_unit}
         "minimize_to_tray": True,     # 关闭时最小化到托盘
         "tray_notified": False,       # 托盘最小化提示是否已弹过（永久只提示一次）
+        "launch_at_startup": False,   # 是否随系统开机自启
         "auto_check_updates": True,   # 启动时自动检查更新
+        "china_mirror": False,        # 是否优先使用中国大陆镜像（Gitee）
         "skip_version": "",           # 跳过的版本号（不再提示该版本）
         "plugins_disabled": [],       # 已禁用插件 ID 列表
         "plugin_data": {},            # 插件私有配置 {pid: {key: value}}
@@ -142,8 +145,9 @@ class AppSettings:
             except ValueError:
                 clean[key] = copy.deepcopy(cls.DEFAULTS[key])
 
-        for key in ("disclaimer_accepted", "tray_notified", "mcp_enabled",
-                    "mobile_enabled", "mobile_allow_control", "mobile_allow_power"):
+        for key in ("disclaimer_accepted", "tray_notified", "launch_at_startup",
+                    "mcp_enabled", "mobile_enabled", "mobile_allow_control",
+                    "mobile_allow_power"):
             if type(raw.get(key, cls.DEFAULTS[key])) is not bool:
                 clean[key] = cls.DEFAULTS[key]
 
@@ -323,7 +327,7 @@ class AppSettings:
                 raise ValueError("engine must be auto, rust or python")
             return value
         if key in ("animations_enabled", "minimize_to_tray",
-                   "auto_check_updates"):
+                   "auto_check_updates", "china_mirror"):
             if type(value) is not bool:
                 raise ValueError(f"{key} must be a boolean")
             return value

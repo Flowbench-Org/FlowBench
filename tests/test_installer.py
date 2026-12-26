@@ -795,10 +795,18 @@ class _Handler(BaseHTTPRequestHandler):
 
 class UpdaterTests(unittest.TestCase):
     def setUp(self):
+        from app.services.settings import settings
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self._saved_china_mirror = settings._data.get("china_mirror")
+        settings._data["china_mirror"] = False
 
     def tearDown(self):
+        from app.services.settings import settings
+        if self._saved_china_mirror is None:
+            settings._data.pop("china_mirror", None)
+        else:
+            settings._data["china_mirror"] = self._saved_china_mirror
         self.tmp.cleanup()
 
     def release(self, **asset):

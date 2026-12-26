@@ -180,7 +180,11 @@ _REPO_HOMEPAGE = f"https://github.com/{_REPO_OWNER}/{_REPO_NAME}"
 # The GitHub account that publishes the official plugins (a person, so it did
 # not change when the repository moved to the organization).
 _OFFICIAL_PUBLISHER = "Carlown"
-_OFFICIAL_HOMEPAGES = (f"https://github.com/{_REPO_OWNER}/", "https://github.com/Carlown/")
+_OFFICIAL_HOMEPAGES = (
+    f"https://github.com/{_REPO_OWNER}/",
+    "https://github.com/Carlown/",
+    "https://gitee.com/flowbench-org/",
+)
 _REPO_BRANCH = "master"
 _MARKET_DIR = "marketplace"
 _GH_API = "https://api.github.com"
@@ -1592,8 +1596,20 @@ class PluginMarketPage(QWidget):
         return int(self._install_counts.get(file_value, 0) or 0)
 
     def _on_install_counts(self, counts):
-        self._install_counts = dict(counts or {})
+        from app.services.mirror import use_china_mirror
+        self._install_counts = {} if use_china_mirror() else dict(counts or {})
         self._update_hot_searches(self._hot_entries)
+
+    def sync_mirror_mode(self):
+        """切换中国大陆镜像后立即同步热门搜索统计显示。"""
+        from app.services.mirror import use_china_mirror
+        if use_china_mirror():
+            self._install_counts = {}
+            self._update_hot_searches(self._hot_entries)
+        else:
+            self._refresh_search_suggestions()
+            if self._all_cards:
+                self.client.fetch_install_counts()
 
     def _update_hot_searches(self, entries):
         """热门词：按近 30 天安装次数排序，次数相同（含还没有统计）时新上架的在前。"""
@@ -1625,17 +1641,27 @@ class PluginMarketPage(QWidget):
 
     def _refresh_search_suggestions(self):
         """刷新热门词和历史列表，不重建控件以避免界面闪动。"""
-        any_counts = any(count > 0 for _term, count in self._hot_searches)
-        # jsDelivr publishes its statistics about two days late, so a fresh
-        # install is not counted at once; say so rather than look broken.
-        self.hotNote.setText(
-            L("按近 30 天安装次数", "By installs in the last 30 days") if any_counts
-            else L("安装统计约有两天延迟，暂按上架时间排列",
-                   "Install stats lag about two days; newest first for now"))
-        self.hotNote.setToolTip(
-            L("安装次数来自 jsDelivr 的公开下载统计，每天更新一次，新的安装大约两天后才会算进来。",
-              "Install counts come from jsDelivr's public download statistics, which update "
-              "daily; a new install shows up after about two days."))
+        from app.services.mirror import use_china_mirror
+        mirror = use_china_mirror()
+        any_counts = (not mirror) and any(count > 0 for _term, count in self._hot_searches)
+        if mirror:
+            self.hotNote.setText(L(
+                "中国大陆镜像暂不支持安装统计，按上架时间排列",
+                "Install stats are unavailable on the Mainland China mirror; newest first"))
+            self.hotNote.setToolTip(L(
+                "Gitee 镜像不提供单文件下载统计，热门搜索将按插件上架时间排列。",
+                "The Gitee mirror does not provide per-file download statistics; popular searches are sorted by release date."))
+        else:
+            # jsDelivr publishes its statistics about two days late, so a fresh
+            # install is not counted at once; say so rather than look broken.
+            self.hotNote.setText(
+                L("按近 30 天安装次数", "By installs in the last 30 days") if any_counts
+                else L("安装统计约有两天延迟，暂按上架时间排列",
+                       "Install stats lag about two days; newest first for now"))
+            self.hotNote.setToolTip(
+                L("安装次数来自 jsDelivr 的公开下载统计，每天更新一次，新的安装大约两天后才会算进来。",
+                  "Install counts come from jsDelivr's public download statistics, which update "
+                  "daily; a new install shows up after about two days."))
         for i, (btn, _rank_label, term_label, count_label) in enumerate(self._hot_buttons):
             visible = i < len(self._hot_searches)
             term, count = self._hot_searches[i] if visible else ("", 0)

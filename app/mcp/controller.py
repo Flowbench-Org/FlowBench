@@ -118,7 +118,7 @@ def read_app_version() -> str:
                 return m.group(1)
         except Exception:
             continue
-    return "1.2.21"
+    return "1.2.22"
 
 
 APP_VERSION = read_app_version()
@@ -2416,6 +2416,7 @@ class FlowBenchController:
             "preferences": safe,
             "runtime": {
                 "disclaimer_accepted": bool(settings.disclaimer_accepted),
+                "launch_at_startup": bool(settings.launch_at_startup),
                 "authorized_count": len(settings.authorized or []),
                 "plugins_disabled": list(settings.plugins_disabled or []),
                 "agent_connection_configured": bool(settings.agent_hub_url and settings.agent_hub_token),

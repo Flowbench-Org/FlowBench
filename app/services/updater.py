@@ -18,11 +18,23 @@ import requests
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 
+from app.services.mirror import (
+    GITEE_LATEST_RELEASE_API,
+    GITEE_RELEASES_URL,
+    GITEE_REPO,
+    use_china_mirror,
+)
 from app.services.version import APP_VERSION
 
 REPO = "Flowbench-Org/FlowBench"
 LATEST_URL = f"https://github.com/{REPO}/releases/latest"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+
+
+def active_releases_url(mirror: bool = None) -> str:
+    """返回当前启用的发布页地址（GitHub 或 Gitee 镜像）。"""
+    is_mirror = use_china_mirror() if mirror is None else bool(mirror)
+    return GITEE_RELEASES_URL if is_mirror else LATEST_URL
 
 _keep_alive = []  # 防止后台检查器被 GC
 
@@ -36,6 +48,11 @@ class DownloadError(Exception):
 
 
 class DownloadCancelled(Exception):
+    pass
+
+
+class NoPublishedReleaseError(Exception):
+    """Raised when the release source has no published release yet (e.g. Gitee 404)."""
     pass
 
 
@@ -53,8 +70,8 @@ def download_error_kind(exc: BaseException) -> str:
     return "other"
 
 
-def pick_setup_asset(release: dict):
-    """Return the installer asset of a GitHub release, or None."""
+def pick_setup_asset(release: dict, *, allow_gitee: bool = False):
+    """Return the installer asset of a GitHub or Gitee release, or None."""
     if not isinstance(release, dict):
         return None
     version = str(release.get("tag_name", "")).strip().lstrip("vV")
@@ -65,8 +82,12 @@ def pick_setup_asset(release: dict):
         name = str(asset.get("name", ""))
         url = str(asset.get("browser_download_url", ""))
         parsed = urlparse(url)
-        if (SETUP_ASSET_RE.match(name) and parsed.scheme == "https"
-                and parsed.hostname == "github.com"):
+        host_ok = parsed.hostname == "github.com" or (
+            allow_gitee
+            and parsed.hostname == "gitee.com"
+            and parsed.path.lower().startswith(f"/{GITEE_REPO.lower()}/")
+        )
+        if SETUP_ASSET_RE.match(name) and parsed.scheme == "https" and host_ok:
             candidates.append(asset)
     if not candidates:
         return None
@@ -235,13 +256,46 @@ def latest_tag_from_page(http=requests):
     return unquote(match.group(1)), str(r.url)
 
 
-def fetch_latest_release(http=requests) -> dict:
-    """Check GitHub for the newest release.
+def _fetch_gitee_latest_release(http=requests) -> dict:
+    """Check Gitee mirror for the newest published release (does not fall back to Git tags)."""
+    headers = {"User-Agent": "FlowBench", "Accept": "application/json"}
+    try:
+        r = http.get(GITEE_LATEST_RELEASE_API, timeout=8, headers=headers)
+        if getattr(r, "status_code", None) == 404:
+            raise NoPublishedReleaseError("Gitee mirror has no published release (404)")
+        r.raise_for_status()
+    except requests.HTTPError as exc:
+        resp = exc.response
+        if resp is not None and resp.status_code == 404:
+            raise NoPublishedReleaseError("Gitee mirror has no published release (404)") from exc
+        raise
+    d = r.json()
+    if not isinstance(d, dict) or not str(d.get("tag_name") or "").strip():
+        raise NoPublishedReleaseError("Gitee mirror returned no published release")
+    tag = str(d.get("tag_name", "")).strip()
+    html_url = str(d.get("html_url") or "").strip()
+    if not html_url:
+        html_url = f"{GITEE_RELEASES_URL}/tag/{tag}"
+    return {
+        "ok": True,
+        "tag": tag,
+        "url": html_url,
+        "newer": is_newer(tag),
+        "asset": pick_setup_asset(d, allow_gitee=True),
+        "notes": str(d.get("body") or "").strip(),
+        "mirror": True,
+    }
+
+
+def fetch_latest_release(http=requests, *, mirror: bool = None) -> dict:
+    """Check GitHub (or Gitee when China mirror is enabled) for the newest release.
 
     The API gives the installer and Markdown release notes for an in-app update.
     When it fails, for example once its hourly limit is used up, the release page
     still tells which version is newest; the update then opens that page in the browser.
     """
+    if use_china_mirror() if mirror is None else bool(mirror):
+        return _fetch_gitee_latest_release(http)
     try:
         r = http.get(_API_URL, timeout=8, headers={"Accept": "application/vnd.github+json"})
         r.raise_for_status()
@@ -254,6 +308,7 @@ def fetch_latest_release(http=requests) -> dict:
             "newer": is_newer(tag),
             "asset": pick_setup_asset(d),
             "notes": str(d.get("body") or "").strip(),
+            "mirror": False,
         }
     except Exception as api_error:
         try:
@@ -267,11 +322,14 @@ def fetch_latest_release(http=requests) -> dict:
             "newer": is_newer(tag),
             "asset": None,
             "notes": "",
+            "mirror": False,
         }
 
 
 def check_error_kind(exc: BaseException) -> str:
-    """Sort a failed update check: rate_limit, network or other."""
+    """Sort a failed update check: no_release, rate_limit, network or other."""
+    if isinstance(exc, NoPublishedReleaseError):
+        return "no_release"
     if isinstance(exc, requests.HTTPError):
         resp = exc.response
         if resp is not None and resp.status_code in (403, 429):
@@ -284,7 +342,19 @@ def check_error_kind(exc: BaseException) -> str:
     return "other"
 
 
-def _check_failure_text(kind: str, L) -> str:
+def _check_failure_text(kind: str, L, *, mirror: bool = False) -> str:
+    if mirror:
+        if kind == "no_release":
+            return L("Gitee 镜像暂未发布发行版，请前往发布页查看或关闭中国大陆镜像。",
+                     "No release has been published on the Gitee mirror yet. Open the release page or disable the Mainland China mirror.")
+        if kind == "rate_limit":
+            return L("Gitee 镜像暂时限制了查询次数，请过一会儿再试，或者打开发布页查看。",
+                     "Gitee mirror is limiting requests for now. Try again later, or open the release page.")
+        if kind == "network":
+            return L("连不上 Gitee 镜像，请检查网络设置。",
+                     "Could not reach the Gitee mirror. Check your network settings.")
+        return L("Gitee 镜像返回了意外的结果，请稍后再试。",
+                 "Gitee mirror sent an unexpected reply. Try again later.")
     if kind == "rate_limit":
         return L("GitHub 暂时限制了查询次数，请过一会儿再试，或者打开发布页查看。",
                  "GitHub is limiting requests for now. Try again later, or open the release page.")
@@ -303,10 +373,16 @@ class _Checker(QObject):
 
     def _work(self):
         cleanup_downloads()
+        mirror = use_china_mirror()
         try:
-            self.done.emit(fetch_latest_release())
+            self.done.emit(fetch_latest_release(mirror=mirror))
         except Exception as e:
-            self.done.emit({"ok": False, "error": str(e), "kind": check_error_kind(e)})
+            self.done.emit({
+                "ok": False,
+                "error": str(e),
+                "kind": check_error_kind(e),
+                "mirror": mirror,
+            })
 
 
 def check_for_updates(parent=None, manual: bool = False, on_finished=None):
@@ -350,9 +426,18 @@ def check_for_updates(parent=None, manual: bool = False, on_finished=None):
                         _show_update_dialog(parent, d["tag"], d["url"], L, d)
                 elif manual:
                     from qfluentwidgets import InfoBar
+                    if d.get("mirror"):
+                        up_to_date = L(
+                            f"当前版本 v{APP_VERSION}，与 Gitee 镜像最新版本一致。",
+                            f"You are on the latest version (v{APP_VERSION}) on the Gitee mirror.",
+                        )
+                    else:
+                        up_to_date = L(
+                            f"当前版本 v{APP_VERSION}，与 GitHub 最新版本一致。",
+                            f"You are on the latest version (v{APP_VERSION}).",
+                        )
                     InfoBar.success(L("已是最新版本", "Up to date"),
-                                    L(f"当前版本 v{APP_VERSION}，与 GitHub 最新版本一致。",
-                                      f"You are on the latest version (v{APP_VERSION})."),
+                                    up_to_date,
                                     parent=parent, duration=4000)
             except Exception:
                 import traceback
@@ -374,13 +459,14 @@ def _show_check_failure(parent, result, L):
     from qfluentwidgets import HyperlinkButton, InfoBar, InfoBarIcon, InfoBarPosition
     from app.ui import info_bar_fit
     info_bar_fit.install()
+    mirror = bool(result.get("mirror"))
     bar = InfoBar(InfoBarIcon.ERROR, L("检查更新失败", "Update check failed"),
-                  _check_failure_text(result.get("kind", "other"), L),
+                  _check_failure_text(result.get("kind", "other"), L, mirror=mirror),
                   Qt.Horizontal, True, 8000, InfoBarPosition.TOP_RIGHT, parent)
     bar.setToolTip(str(result.get("error", "")))
     # The browser may get through where the app cannot (proxy, VPN), and the
     # link must be in place before the bar is shown and positioned.
-    bar.addWidget(HyperlinkButton(LATEST_URL, L("打开发布页", "Open release page"), bar))
+    bar.addWidget(HyperlinkButton(active_releases_url(mirror), L("打开发布页", "Open release page"), bar))
     bar.show()
     return bar
 
@@ -444,7 +530,8 @@ def _make_update_dialog(parent, tag, url, L, info=None):
     header_row.addWidget(title)
     header_row.addStretch(1)
 
-    page_url = url or LATEST_URL
+    mirror = bool(info.get("mirror")) if "mirror" in info else use_china_mirror()
+    page_url = url or active_releases_url(mirror)
     link_color = "#8AB4F8" if dark else "#0B57D0"
     open_page_btn = QPushButton(L("打开发布页", "Open release page"), box)
     open_page_btn.setCursor(Qt.PointingHandCursor)
@@ -508,13 +595,21 @@ def _make_update_dialog(parent, tag, url, L, info=None):
     box.viewLayout.addWidget(ver_card)
 
     # Action hint
-    hint_text = (
-        L("点“立即更新”将在软件内下载并自动安装，完成后自动重新打开 FlowBench。",
-          "Update now downloads and installs it, then reopens FlowBench automatically.")
-        if self_update else
-        L("点“去更新”将在浏览器中打开 GitHub 发布页下载安装包。",
-          "Click Update to open the GitHub Releases page in your browser.")
-    )
+    if self_update:
+        hint_text = L(
+            "点“立即更新”将在软件内下载并自动安装，完成后自动重新打开 FlowBench。",
+            "Update now downloads and installs it, then reopens FlowBench automatically.",
+        )
+    elif mirror:
+        hint_text = L(
+            "点“去更新”将在浏览器中打开 Gitee 发布页下载安装包。",
+            "Click Update to open the Gitee Releases page in your browser.",
+        )
+    else:
+        hint_text = L(
+            "点“去更新”将在浏览器中打开 GitHub 发布页下载安装包。",
+            "Click Update to open the GitHub Releases page in your browser.",
+        )
     msg = CaptionLabel(hint_text, box)
     msg.setWordWrap(True)
     box.viewLayout.addWidget(msg)
@@ -617,7 +712,8 @@ def _show_update_dialog(parent, tag, url, L, info=None):
         if self_update:
             start_self_update(parent, tag, info["asset"], url)
         else:
-            QDesktopServices.openUrl(QUrl(url or LATEST_URL))
+            mirror = bool(info.get("mirror")) if "mirror" in info else use_china_mirror()
+            QDesktopServices.openUrl(QUrl(url or active_releases_url(mirror)))
 
 
 class _Downloader(QObject):
@@ -659,10 +755,14 @@ def _format_mb(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def _download_failure_text(kind: str, L) -> str:
+def _download_failure_text(kind: str, L, *, mirror: bool = False) -> str:
     if kind == "network":
+        if mirror:
+            return L("无法连接 Gitee 镜像，或者下载中途断开了。", "Could not reach the Gitee mirror, or the download was interrupted.")
         return L("无法连接 GitHub，或者下载中途断开了。", "Could not reach GitHub, or the download was interrupted.")
     if kind == "http":
+        if mirror:
+            return L("Gitee 镜像暂时无法提供这个文件。", "Gitee mirror could not provide the file right now.")
         return L("GitHub 暂时无法提供这个文件。", "GitHub could not provide the file right now.")
     if kind == "corrupt":
         return L("下载的文件不完整或已损坏，已经删除。", "The downloaded file was incomplete or damaged, so it was deleted.")
@@ -677,6 +777,14 @@ def _make_download_dialog(parent, tag, asset, L, page_url=None):
     from qfluentwidgets import CaptionLabel, MessageBoxBase, ProgressBar, SubtitleLabel
 
     name = str(asset.get("name") or f"FlowBench-Setup-{tag.lstrip('vV')}.exe")
+    asset_host = urlparse(str(asset.get("url") or "")).hostname or ""
+    mirror = asset_host == "gitee.com" or (
+        not asset_host and use_china_mirror()
+    )
+    connecting_text = (
+        L("正在连接 Gitee 镜像…", "Connecting to Gitee mirror…")
+        if mirror else L("正在连接 GitHub…", "Connecting to GitHub…")
+    )
 
     class UpdateDownloadDialog(MessageBoxBase):
         """下载新版安装包，带进度条；失败可重试，或改用浏览器从发布页下载。"""
@@ -684,14 +792,14 @@ def _make_download_dialog(parent, tag, asset, L, page_url=None):
         def __init__(self):
             super().__init__(parent)
             self.setup_path = None
-            self.page_url = page_url or LATEST_URL
+            self.page_url = page_url or active_releases_url(mirror)
             self.setup_name = name
             self.opened_browser = False
             self.titleLabel = SubtitleLabel(L(f"正在下载 FlowBench {tag}", f"Downloading FlowBench {tag}"), self)
             self.bar = ProgressBar(self)
             self.bar.setRange(0, 1000)
             self.bar.setValue(0)
-            self.detail = CaptionLabel(L("正在连接 GitHub…", "Connecting to GitHub…"), self)
+            self.detail = CaptionLabel(connecting_text, self)
             self.detail.setWordWrap(True)
             self.viewLayout.addWidget(self.titleLabel)
             self.viewLayout.addSpacing(6)
@@ -720,7 +828,7 @@ def _make_download_dialog(parent, tag, asset, L, page_url=None):
             self.cancelButton.setText(L("取消", "Cancel"))
             self.detail.setToolTip("")
             self.titleLabel.setText(L(f"正在下载 FlowBench {tag}", f"Downloading FlowBench {tag}"))
-            self.detail.setText(L("正在连接 GitHub…", "Connecting to GitHub…"))
+            self.detail.setText(connecting_text)
             self.bar.setError(False)
             self.bar.setValue(0)
             self._started = time.monotonic()
@@ -761,7 +869,7 @@ def _make_download_dialog(parent, tag, asset, L, page_url=None):
                 self.accept()
             elif not result.get("cancelled"):
                 self.titleLabel.setText(L("下载失败", "Download failed"))
-                reason = _download_failure_text(result.get("kind", "other"), L)
+                reason = _download_failure_text(result.get("kind", "other"), L, mirror=mirror)
                 # The file name on its own line: it has no spaces to wrap at.
                 hint = L(f"点“重试”再试一次，或者点“用浏览器下载”，从发布页下载并运行：\n{name}",
                          f"Click Retry to try again, or Open in browser to download and run "

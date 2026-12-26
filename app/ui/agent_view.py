@@ -31,7 +31,7 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, Compact
                             InfoBarPosition, LineEdit, PasswordLineEdit,
                             PrimaryPushButton, PushButton, ScrollArea, SearchLineEdit,
                             SimpleCardWidget, StrongBodyLabel, SubtitleLabel, SwitchButton,
-                            getFont, isDarkTheme, setCustomStyleSheet, themeColor, Theme)
+                            getFont, isDarkTheme, qconfig, setCustomStyleSheet, themeColor, Theme)
 
 from agent.transport import number_text
 from app.services import agent_limits
@@ -269,6 +269,8 @@ class AgentRow(QWidget):
         layout.addWidget(check)
         layout.addStretch(1)
         check.stateChanged.connect(self.update)
+        qconfig.themeChanged.connect(self.update)
+        qconfig.themeColorChanged.connect(self.update)
 
         self._removed = removed
         self.deleteBtn = None

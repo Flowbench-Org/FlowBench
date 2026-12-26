@@ -108,7 +108,7 @@ One step (stops at the first failure and prints the installer path):
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build_installer.ps1
-# Output: installer/FlowBench-Setup-1.2.21.exe
+# Output: installer/FlowBench-Setup-1.2.22.exe
 ```
 
 Python, the packages in `requirements.txt` and PyInstaller build the application and its own
@@ -127,7 +127,7 @@ powershell -File build_all.ps1
 python -m PyInstaller --clean --noconfirm Uninstall.spec
 python tools/make_payload.py
 python -m PyInstaller --clean --noconfirm Setup.spec
-# Output: dist/FlowBench-Setup-1.2.21.exe
+# Output: dist/FlowBench-Setup-1.2.22.exe
 ```
 
 To publish, upload `FlowBench-Setup-<version>.exe` to the GitHub release under exactly that
