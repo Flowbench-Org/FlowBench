@@ -25,10 +25,13 @@ for _cand in (_engine_name, os.path.join('engine', 'target', 'release', _engine_
         _desktop_engine = [(_cand, '.')]
         break
 
-_mcp_exe = [('dist/FlowBench-MCP.exe', '.')] if os.path.isfile('dist/FlowBench-MCP.exe') else []
+# Desktop installs expose MCP directly via `FlowBench.exe --mcp` (and the
+# built-in HTTP server in Settings), so bundling the standalone 15+ MB
+# FlowBench-MCP.exe inside dist/FlowBench would duplicate the Python runtime.
+# Standalone dist/FlowBench-MCP.exe is still built separately by MCP.spec.
 
 # 排除环境中无关的可编辑安装包（phantom_backend 等），
-# 避免把 torch/scipy 等巨型依赖拖进 exe。
+# 避免把 torch/scipy/numpy 等巨型依赖拖进 exe。
 
 a = Analysis(
     ['main.py'],
@@ -50,7 +53,6 @@ a = Analysis(
         ('agent/sysmetrics.py', 'agent_template/linux/agent'),
         ('agent/__init__.py', 'agent_template/linux/agent'),
         *_engine_datas,
-        *_mcp_exe,
     ],
     hiddenimports=[
         'shiboken6.Shiboken',
@@ -76,9 +78,12 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'torch', 'torchvision', 'torchaudio', 'tensorflow', 'numpy.testing',
+        'torch', 'torchvision', 'torchaudio', 'tensorflow', 'numpy',
         'scipy', 'pandas', 'matplotlib', 'phantom_backend', 'IPython',
-        'jupyter', 'notebook', 'cv2', 'PIL.ImageQt',
+        'jupyter', 'notebook', 'cv2', 'PIL', 'colorthief',
+        'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtPdf',
+        'PySide6.QtMultimedia', 'PySide6.QtWebEngineCore', 'PySide6.Qt3DCore',
+        'PySide6.QtOpenGL', 'PySide6.QtOpenGLWidgets', 'PySide6.QtVirtualKeyboard',
     ],
     noarchive=False,
     optimize=0,
@@ -87,10 +92,24 @@ a = Analysis(
 
 # PyInstaller can collect an incompatible ICU runtime from another dependency.
 # Qt uses the ICU runtime shipped with Windows; bundling ICU 78 hides required
-# Qt entry points and breaks QtCore loading.
+# Qt entry points and breaks QtCore loading. Also drop unused software OpenGL,
+# QML/Quick, PDF and VirtualKeyboard DLLs (keep Qt6OpenGL/Qt6OpenGLWidgets
+# because Qt6Charts.dll links them at the C++ level).
+_DROP_BINARIES = {
+    'icuuc.dll', 'icudt78.dll',
+    'opengl32sw.dll', 'd3dcompiler_47.dll',
+    'qt6pdf.dll', 'qpdf.dll', 'qt6quick.dll', 'qt6qml.dll',
+    'qt6qmlmodels.dll', 'qt6virtualkeyboard.dll',
+}
 a.binaries = [
     item for item in a.binaries
-    if os.path.basename(item[0]).lower() not in {'icuuc.dll', 'icudt78.dll'}
+    if os.path.basename(item[0]).lower() not in _DROP_BINARIES
+]
+# Keep only Chinese/English Qt base translations; ~6 MB of other locales are unused.
+a.datas = [
+    item for item in a.datas
+    if (not item[0].replace('\\', '/').lower().startswith('pyside6/translations/')
+        or item[0].replace('\\', '/').lower().endswith(('_zh_cn.qm', '_en.qm')))
 ]
 
 pyz = PYZ(a.pure)

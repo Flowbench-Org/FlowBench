@@ -72,7 +72,10 @@ class UiPolishTests(unittest.TestCase):
                 window.monitor, window.market, window.settingsView]
 
     def test_page_reveal_animations_are_freed(self):
+        from app.ui.page_transition import Win11StackedWidget, detect_header_cut_y
+
         window = self.make_window(animations=True)
+        self.assertIsInstance(window.stackedWidget.view, Win11StackedWidget)
 
         def animations():
             return len(window.findChildren(QAbstractAnimation))
@@ -81,15 +84,149 @@ class UiPolishTests(unittest.TestCase):
         for _round in range(3):
             for page in self.pages(window):
                 window.switchTo(page)
-                self.wait(1400)
+                self.wait(450)
             counts.append(animations())
-        # Before the fix every round added ~800 objects that were never deleted.
-        self.assertLess(counts[2] - counts[0], 100, counts)
-        self.wait(1500)     # let the last page's watchdog restore everything
+        # Single reusable QVariantAnimation: zero leaked animations across switches.
+        self.assertEqual(counts[2] - counts[0], 0, counts)
         self.assertEqual(window._control_reveals, [])
         self.assertEqual([w for w in window.settingsView.findChildren(QWidget)
                           if w.graphicsEffect() is not None
                           and type(w.graphicsEffect()).__name__ == "QGraphicsOpacityEffect"], [])
+
+        # Built-in pages expose a stationary top header cut below the page title.
+        for page in self.pages(window):
+            window.stackedWidget.view.setCurrentWidget(page, duration=0)
+            self.settle()
+            cut_y = detect_header_cut_y(page)
+            self.assertGreaterEqual(cut_y, 24, page.objectName())
+            self.assertLessEqual(cut_y, 92, page.objectName())
+
+    def test_win11_page_transition_phases_interruption_and_toggle(self):
+        from app.ui.page_transition import OUT_DURATION_MS, TOTAL_DURATION_MS
+
+        window = self.make_window(animations=True)
+        view = window.stackedWidget.view
+        panel = window.navigationInterface.panel
+        self.assertTrue(panel.isIndicatorAnimationEnabled())
+
+        # Start transition Dashboard -> Settings: stack switches immediately and
+        # overlay renders both fade-out and slide-in phases cleanly in light & dark.
+        for theme in (Theme.LIGHT, Theme.DARK):
+            setTheme(theme)
+            self.settle()
+            view.setCurrentWidget(window.dashboard, duration=0)
+            self.settle()
+            finished = []
+            view.aniFinished.connect(lambda: finished.append(True))
+
+            window.switchTo(window.settingsView)
+            self.assertIs(window.stackedWidget.currentWidget(), window.settingsView)
+            self.assertTrue(view._overlay.isVisible())
+            self.assertEqual(view._ani.state(), QAbstractAnimation.State.Running)
+            self.assertEqual(view._ani.duration(), TOTAL_DURATION_MS)
+
+            # Sample Phase 1 (fade-out) and Phase 2 (upward slide-in) frames.
+            view._ani.pause()
+            view._overlay.set_elapsed(OUT_DURATION_MS * 0.5)
+            phase1_img = view._overlay.grab().toImage()
+            view._overlay.set_elapsed(OUT_DURATION_MS + 40.0)
+            phase2_img = view._overlay.grab().toImage()
+            self.assertFalse(phase1_img.isNull())
+            self.assertFalse(phase2_img.isNull())
+            self.assertNotEqual(phase1_img, phase2_img)
+            view._ani.resume()
+
+            # Rapid mid-transition switch interrupts cleanly without stale overlay.
+            window.switchTo(window.stress)
+            self.assertIs(window.stackedWidget.currentWidget(), window.stress)
+            self.assertTrue(view._overlay.isVisible())
+            self.wait(TOTAL_DURATION_MS + 120)
+            self.assertFalse(view._overlay.isVisible())
+            self.assertTrue(finished)
+            try:
+                view.aniFinished.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+
+        # Disabling page animations immediately stops overlay & sidebar indicator ani.
+        window.set_page_animations_enabled(False)
+        self.assertFalse(panel.isIndicatorAnimationEnabled())
+        window.switchTo(window.monitor)
+        self.assertFalse(view._overlay.isVisible())
+        self.assertIs(window.stackedWidget.currentWidget(), window.monitor)
+
+    def test_win11_transition_matches_surface_color_and_never_blanks(self):
+        from app.ui.page_transition import (
+            IN_START_MS,
+            OUT_DURATION_MS,
+            TOTAL_DURATION_MS,
+            _surface_bg_color,
+        )
+
+        window = self.make_window(animations=True)
+        view = window.stackedWidget.view
+        self.assertLess(IN_START_MS, OUT_DURATION_MS)
+
+        for theme in (Theme.DARK, Theme.LIGHT):
+            setTheme(theme)
+            # Allow FluentWindow.backgroundColorAni (150 ms) to finish settling.
+            self.wait(220)
+
+            # 1. Surface color must match StackedWidget's elevated QSS canvas,
+            #    not the darker/cooler outer FluentWindow background.
+            surf = _surface_bg_color(view)
+            outer = window._normalBackgroundColor()
+            self.assertNotEqual(surf.getRgb()[:3], outer.getRgb()[:3])
+
+            cur = view.currentWidget()
+            cur.hide()
+            self.settle(2)
+            empty_sw = window.grab().toImage()
+            cur.show()
+            self.settle(2)
+            vpos = view.mapTo(window, QPoint(0, 0))
+            real_surf = empty_sw.pixelColor(vpos.x() + 50, vpos.y() + 50)
+            for c_a, c_b in zip(surf.getRgb()[:3], real_surf.getRgb()[:3]):
+                self.assertLessEqual(abs(c_a - c_b), 1, (theme, surf.getRgb(), real_surf.getRgb()))
+
+            # 2. Switching Settings -> Market (plain QWidget page) must never flash
+            #    the default light palette background in Dark mode.
+            view.setCurrentWidget(window.settingsView, duration=0)
+            self.settle()
+            window.switchTo(window.market)
+            view._ani.pause()
+            view._overlay.set_elapsed(float(TOTAL_DURATION_MS))
+            market_end = view._overlay.grab().toImage().convertToFormat(QImage.Format_ARGB32)
+            for sample_pt in ((market_end.width() - 12, 12), (market_end.width() // 2, market_end.height() - 40)):
+                px = market_end.pixelColor(*sample_pt)
+                for c_a, c_b in zip(px.getRgb()[:3], surf.getRgb()[:3]):
+                    self.assertLessEqual(abs(c_a - c_b), 2, (theme, sample_pt, px.getRgb(), surf.getRgb()))
+            view._stopAnimation()
+            self.settle()
+
+            # 3. Switching Settings -> Collab must keep the surface background
+            #    invariant and never blink to an empty canvas at any timestamp.
+            view.setCurrentWidget(window.settingsView, duration=0)
+            self.settle()
+            window.switchTo(window.collab)
+            view._ani.pause()
+            for ts in (0, 30, IN_START_MS, (IN_START_MS + OUT_DURATION_MS) // 2, OUT_DURATION_MS, 130, TOTAL_DURATION_MS):
+                view._overlay.set_elapsed(float(ts))
+                frame = view._overlay.grab().toImage().convertToFormat(QImage.Format_ARGB32)
+                bg_sample = frame.pixelColor(frame.width() - 12, 12)
+                for c_a, c_b in zip(bg_sample.getRgb()[:3], surf.getRgb()[:3]):
+                    self.assertLessEqual(abs(c_a - c_b), 1, (theme, ts, bg_sample.getRgb(), surf.getRgb()))
+                non_bg = 0
+                for y in range(90, frame.height() - 10, 12):
+                    for x in range(24, frame.width() - 24, 12):
+                        px = frame.pixelColor(x, y)
+                        if max(abs(px.red() - surf.red()),
+                               abs(px.green() - surf.green()),
+                               abs(px.blue() - surf.blue())) > 4:
+                            non_bg += 1
+                self.assertGreater(non_bg, 20, f"Blank frame at theme={theme} t={ts}ms")
+            view._stopAnimation()
+            self.settle()
 
     def test_page_shortcuts_follow_sidebar_order(self):
         window = self.make_window()
@@ -143,6 +280,110 @@ class UiPolishTests(unittest.TestCase):
         self.assertEqual(len({spin.width() for spin in spins}), 1)
         rights = {spin.mapTo(view, QPoint(spin.width(), 0)).x() for spin in spins}
         self.assertEqual(len(rights), 1)
+
+        # Also stays aligned when the Default test parameters card is expanded.
+        view.defaultsExpandCard.setExpand(True)
+        self.settle()
+        self.assertTrue(view.defaultsExpandCard.isExpand)
+        self.assertGreater(view.defaultsExpandCard.height(), view.defaultsExpandCard.card.height())
+        expanded_rights = {spin.mapTo(view, QPoint(spin.width(), 0)).x() for spin in spins}
+        self.assertEqual(len(expanded_rights), 1)
+        view.defaultsExpandCard.setExpand(False)
+        self.settle()
+        self.assertEqual(view.defaultsExpandCard.height(), view.defaultsExpandCard.card.height())
+
+    def test_settings_expandable_cards_toggle_cleanly(self):
+        view = self.make_window().settingsView
+        cards = (
+            view.windowExpandCard,
+            view.updateExpandCard,
+            view.defaultsExpandCard,
+            view.mcpExpandCard,
+            view.dataExpandCard,
+        )
+        for card in cards:
+            self.assertFalse(card.isExpand)
+            collapsed_h = card.card.height()
+            card.setExpand(True)
+            self.settle()
+            self.assertTrue(card.isExpand)
+            self.assertGreater(card.height(), collapsed_h)
+            card.setExpand(False)
+            self.settle()
+            self.assertFalse(card.isExpand)
+            self.assertEqual(card.height(), collapsed_h)
+
+    def test_settings_expandable_cards_animate_smoothly(self):
+        from PySide6.QtCore import QEvent, QObject
+
+        window = self.make_window(animations=True)
+        window.switchTo(window.settingsView)
+        self.wait(1500)
+        sv = window.settingsView
+        sv.updateExpandCard.setExpand(True)
+        self.wait(420)
+        card = sv.defaultsExpandCard
+        root_lay = sv.view.layout()
+        idx_card = root_lay.indexOf(card)
+        engine_card = root_lay.itemAt(idx_card - 1).widget()
+        section_lbl = root_lay.itemAt(idx_card - 3).widget()
+        base_positions = (section_lbl.y(), engine_card.y(), card.y())
+
+        bad_frames = []
+
+        class _LayoutSpy(QObject):
+            def eventFilter(self, _obj, ev):
+                if ev.type() in (QEvent.Move, QEvent.Paint):
+                    cur = (section_lbl.y(), engine_card.y(), card.y())
+                    if cur != base_positions:
+                        bad_frames.append((ev.type().name, cur))
+                return False
+
+        spy = _LayoutSpy()
+        for w in (sv.view, card, section_lbl, engine_card):
+            w.installEventFilter(spy)
+
+        collapsed_h = card.card.height()
+        expand_heights = []
+        card._heightAni.valueChanged.connect(lambda _v: expand_heights.append(card.height()))
+
+        card.setExpand(True)
+        self.wait(420)
+        expanded_h = card.height()
+        self.assertTrue(card.isExpand)
+        self.assertGreater(expanded_h, collapsed_h)
+        mid_expand = [h for h in expand_heights if collapsed_h < h < expanded_h]
+        self.assertTrue(mid_expand, f"Expected intermediate expand frames, got {expand_heights}")
+        self.assertIsNone(card.view.graphicsEffect())
+        self.assertAlmostEqual(card.card.expandButton.getAngle(), 180.0, delta=1.0)
+
+        collapse_heights = []
+        card._heightAni.valueChanged.disconnect()
+        card._heightAni.valueChanged.connect(lambda _v: collapse_heights.append(card.height()))
+        card.setExpand(False)
+        self.wait(420)
+        self.assertFalse(card.isExpand)
+        self.assertEqual(card.height(), collapsed_h)
+        mid_collapse = [h for h in collapse_heights if collapsed_h < h < expanded_h]
+        self.assertTrue(mid_collapse, f"Expected intermediate collapse frames, got {collapse_heights}")
+        self.assertIsNone(card.view.graphicsEffect())
+        self.assertAlmostEqual(card.card.expandButton.getAngle(), 0.0, delta=1.0)
+        self.assertEqual(bad_frames, [], f"Above cards twitched during animation: {bad_frames[:10]}")
+
+    def test_theme_changed_after_settings_or_overlay_deletion_does_not_crash(self):
+        from app.ui.busy_overlay import BusyOverlay
+        from app.ui.settings_view import SettingsView
+
+        sv = SettingsView()
+        overlay = BusyOverlay()
+        sv.deleteLater()
+        overlay.deleteLater()
+        self.settle()
+        # Triggering global themeChanged after deletion must not raise RuntimeError.
+        setTheme(Theme.DARK)
+        self.settle()
+        setTheme(Theme.LIGHT)
+        self.settle()
 
     def test_agent_connection_fields_share_a_column(self):
         window = self.make_window()

@@ -1,14 +1,15 @@
 """设置页：主题/语言/默认参数/日志管理/检查更新/安卓伴侣应用/作者。"""
-from PySide6.QtCore import Qt, QUrl, QTimer
-from PySide6.QtGui import QColor, QDesktopServices, QCursor, QFont
+from PySide6.QtCore import Property, QAbstractAnimation, QEasingCurve, QEvent, QPropertyAnimation, QRectF, Qt, QUrl, QTimer
+from PySide6.QtGui import QColor, QDesktopServices, QCursor, QFont, QPainter, QPainterPath
 import shiboken6
-from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout,
-                               QVBoxLayout, QWidget, QPushButton)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QGraphicsOpacityEffect,
+                               QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget, QPushButton)
 from qfluentwidgets import (BodyLabel, CaptionLabel, ColorDialog, ComboBox, InfoBar,
                             MessageBox, PasswordLineEdit, PushButton, ScrollArea,
-                            SimpleCardWidget, SpinBox, StrongBodyLabel, SubtitleLabel,
-                            SwitchButton, setTheme, setThemeColor, Theme, IconWidget,
-                            FluentIcon, isDarkTheme, qconfig)
+                            SimpleCardWidget, SimpleExpandGroupSettingCard, SpinBox,
+                            StrongBodyLabel, SubtitleLabel, SwitchButton, setTheme,
+                            setThemeColor, Theme, IconWidget, FluentIcon, isDarkTheme,
+                            qconfig)
 
 from app.services import autostart
 from app.services.logger import log
@@ -17,6 +18,7 @@ from app.services.settings import settings
 from app.services.updater import APP_VERSION, format_version_tag, version_badge_stylesheet
 from app.ui.disclaimer import DisclaimerDialog
 from app.ui.i18n import L
+from app.ui.icons import PHONE_WIN11_ICON
 
 ANDROID_APP_NAME = "FlowBench Android"
 ANDROID_APP_URL = "https://github.com/Flowbench-Org/flowbench-android"
@@ -135,6 +137,14 @@ def _run_appearance_with_busy(widget, title: str, sub_text: str, steps):
     QTimer.singleShot(40, lambda: _run_step(0))
 
 
+def _muted_caption(text: str, parent=None) -> CaptionLabel:
+    """Create a secondary caption matching Windows 11 / ExpandSettingCard subtitle tone."""
+    lbl = CaptionLabel(text, parent)
+    lbl.setTextColor(QColor(96, 96, 96), QColor(208, 208, 208))
+    lbl.setWordWrap(True)
+    return lbl
+
+
 class SettingRow(QWidget):
     def __init__(self, title, desc, control, parent=None):
         super().__init__(parent)
@@ -150,12 +160,299 @@ class SettingRow(QWidget):
         lay.addWidget(control)
 
 
+class FluentSettingCard(SimpleCardWidget):
+    """Windows 11 风格单行设置卡片：左侧图标 + 标题/说明，右侧控件。"""
+
+    def __init__(self, icon, title: str, desc: str = "", control=None, parent=None, *,
+                 title_extra=None, extra_below=None):
+        super().__init__(parent)
+        self.setBorderRadius(6)
+        self.setMinimumHeight(68 if (desc or extra_below) else 52)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 12, 20, 12)
+        lay.setSpacing(16)
+
+        self.iconWidget = IconWidget(icon, self)
+        self.iconWidget.setFixedSize(16, 16)
+        lay.addWidget(self.iconWidget, 0, Qt.AlignVCenter)
+
+        self.textLayout = QVBoxLayout()
+        self.textLayout.setContentsMargins(0, 0, 0, 0)
+        self.textLayout.setSpacing(2)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        self.titleLabel = BodyLabel(title, self)
+        title_row.addWidget(self.titleLabel)
+        if title_extra is not None:
+            title_row.addWidget(title_extra)
+        title_row.addStretch(1)
+        self.textLayout.addLayout(title_row)
+
+        self.descLabel = _muted_caption(desc, self)
+        if not desc:
+            self.descLabel.hide()
+        self.textLayout.addWidget(self.descLabel)
+
+        if extra_below is not None:
+            self.textLayout.addWidget(extra_below)
+
+        lay.addLayout(self.textLayout, 1)
+
+        if control is not None:
+            lay.addWidget(control, 0, Qt.AlignVCenter)
+
+
+class FluentExpandCard(SimpleExpandGroupSettingCard):
+    """Windows 11 风格可展开设置卡片：点击标题栏平滑展开/折叠子设置项。"""
+
+    EXPAND_MS = 280
+    COLLAPSE_MS = 240
+
+    def __init__(self, icon, title: str, content: str = "", parent=None):
+        super().__init__(icon, title, content, parent)
+        self._expand_height = 0
+        self._target_view_h = 0
+        self._view_opacity_effect = None
+
+        self.card.setCursor(QCursor(Qt.PointingHandCursor))
+        self.card.titleLabel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.card.contentLabel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+
+        # Keep header bottom corners square whenever the drawer is visually open
+        # (including during collapse animation), matching ExpandBorderWidget.
+        card_ref = self.card
+        owner_ref = self
+
+        def _paint_header(_event, _card=card_ref, _owner=owner_ref):
+            painter = QPainter(_card)
+            painter.setRenderHints(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 13) if isDarkTheme() else QColor(255, 255, 255, 170))
+            path = QPainterPath()
+            path.setFillRule(Qt.WindingFill)
+            path.addRoundedRect(QRectF(_card.rect().adjusted(1, 1, -1, -1)), 6, 6)
+            if _owner.isExpand or _owner.height() > _card.height():
+                path.addRect(1, _card.height() - 8, _card.width() - 2, 8)
+            painter.drawPath(path.simplified())
+
+        self.card.paintEvent = _paint_header
+
+        # Let FluentExpandCard.setExpand be the sole driver of the chevron animation
+        # (otherwise ExpandButton.__onClicked starts a duplicate 200 ms animation).
+        try:
+            self.card.expandButton.clicked.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        self.card.expandButton.clicked.connect(self.toggleExpand)
+
+        # Replace upstream scrollbar-based animation (which breaks when viewport
+        # height changes mid-animation) with a dedicated height + drawer slide +
+        # fade animation synchronized with the chevron rotation.
+        self._heightAni = QPropertyAnimation(self, b"expandHeight", self)
+        self._heightAni.setEasingCurve(QEasingCurve.OutCubic)
+        self._heightAni.setDuration(self.EXPAND_MS)
+        self._heightAni.finished.connect(self._on_expand_finished)
+
+        self.card.expandButton.rotateAni.setEasingCurve(QEasingCurve.OutCubic)
+        self.card.expandButton.rotateAni.setDuration(self.EXPAND_MS)
+
+    def _get_expand_height(self) -> int:
+        return self._expand_height
+
+    def _set_card_height(self, target_h: int):
+        target_h = max(self.card.height(), int(target_h))
+        self.setFixedHeight(target_h)
+        parent = self.parentWidget()
+        if parent is not None and hasattr(parent, "sync_height"):
+            parent.sync_height()
+
+    def _set_expand_height(self, value: int):
+        val = max(0, int(value))
+        self._expand_height = val
+        self._set_card_height(self.card.height() + val)
+        # Keep rows anchored at the top so items reveal cleanly top-to-bottom
+        # without the bottom item flashing directly under the header.
+        if self.verticalScrollBar().value() != 0:
+            self.verticalScrollBar().setValue(0)
+        if self._view_opacity_effect is not None and self._target_view_h > 0:
+            ratio = max(0.0, min(1.0, val / float(self._target_view_h)))
+            self._view_opacity_effect.setOpacity(ratio ** 0.75)
+        self.card.update()
+        self.borderWidget.update()
+
+    expandHeight = Property(int, _get_expand_height, _set_expand_height)
+
+    def _clear_opacity_effect(self):
+        effect = self._view_opacity_effect
+        self._view_opacity_effect = None
+        if effect is None:
+            return
+        try:
+            if shiboken6.isValid(self.view) and self.view.graphicsEffect() is effect:
+                self.view.setGraphicsEffect(None)
+        except RuntimeError:
+            pass
+
+    def _ensure_opacity_effect(self, initial: float):
+        if not shiboken6.isValid(self.view):
+            return
+        effect = self._view_opacity_effect
+        if effect is None or not shiboken6.isValid(effect) or self.view.graphicsEffect() is not effect:
+            effect = QGraphicsOpacityEffect(self.view)
+            self.view.setGraphicsEffect(effect)
+            self._view_opacity_effect = effect
+        effect.setOpacity(max(0.0, min(1.0, initial)))
+
+    def add_header_widget(self, widget: QWidget):
+        """在标题栏展开箭头左侧挂载快捷控件（例如总开关）。"""
+        self.addWidget(widget)
+
+    def add_item(self, title: str, desc: str, control: QWidget, *,
+                 left_indent: int = 48, right_margin: int = 20) -> QWidget:
+        """添加一条带细分割线和缩进的子设置行。"""
+        row = QWidget(self.view)
+        row.setMinimumHeight(56 if desc else 46)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(left_indent, 11, right_margin, 11)
+        lay.setSpacing(16)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(2)
+        t = BodyLabel(title, row)
+        col.addWidget(t)
+        if desc:
+            col.addWidget(_muted_caption(desc, row))
+        lay.addLayout(col, 1)
+        lay.addWidget(control, 0, Qt.AlignVCenter)
+
+        self.addGroupWidget(row)
+        return row
+
+    def add_footer(self, widget: QWidget, *,
+                   left_indent: int = 48, right_margin: int = 20) -> QWidget:
+        """添加一条全宽底部说明/按钮行（自动带顶部分割线）。"""
+        row = QWidget(self.view)
+        lay = QVBoxLayout(row)
+        lay.setContentsMargins(left_indent, 11, right_margin, 12)
+        lay.setSpacing(8)
+        widget.setParent(row)
+        lay.addWidget(widget)
+        self.addGroupWidget(row)
+        return row
+
+    def _desired_view_height(self) -> int:
+        self.viewLayout.activate()
+        vp = self.viewport()
+        w = (vp.width() if vp is not None and vp.width() > 0 else self.width())
+        if w > 0 and self.viewLayout.hasHeightForWidth():
+            h = self.viewLayout.heightForWidth(w)
+            if h > 0:
+                return h
+        return max(1, self.viewLayout.sizeHint().height())
+
+    def _adjustViewSize(self):
+        h = self._desired_view_height()
+        self._target_view_h = h
+        self.spaceWidget.setFixedHeight(h)
+        if self.isExpand and self._heightAni.state() != QAbstractAnimation.Running:
+            self._expand_height = h
+            self._set_card_height(self.card.height() + h)
+            self.verticalScrollBar().setValue(0)
+
+    def refresh_height(self):
+        """子项文案变化时同步更新展开高度。"""
+        if not shiboken6.isValid(self):
+            return
+        self._adjustViewSize()
+
+    def _on_expand_finished(self):
+        if not shiboken6.isValid(self):
+            return
+        self._clear_opacity_effect()
+        if self.isExpand:
+            h = self._desired_view_height()
+            self._target_view_h = h
+            self._expand_height = h
+            self.spaceWidget.setFixedHeight(h)
+            self._set_card_height(self.card.height() + h)
+        else:
+            self._expand_height = 0
+            self._set_card_height(self.card.height())
+        self.verticalScrollBar().setValue(0)
+        self.card.update()
+        self.borderWidget.update()
+
+    def _animate_chevron(self, isExpand: bool, duration: int):
+        btn = self.card.expandButton
+        btn.rotateAni.stop()
+        btn.rotateAni.setEasingCurve(QEasingCurve.OutCubic)
+        btn.rotateAni.setDuration(duration)
+        btn.rotateAni.setStartValue(btn.getAngle())
+        btn.rotateAni.setEndValue(180 if isExpand else 0)
+        btn.rotateAni.start()
+
+    def setExpand(self, isExpand: bool):
+        if self.isExpand == isExpand:
+            return
+        h = self._desired_view_height()
+        self._target_view_h = h
+        self.spaceWidget.setFixedHeight(h)
+        self.verticalScrollBar().setValue(0)
+
+        self.isExpand = isExpand
+        self.setProperty("isExpand", isExpand)
+
+        if not bool(settings.animations_enabled):
+            self._heightAni.stop()
+            self.card.expandButton.rotateAni.stop()
+            self._clear_opacity_effect()
+            self._expand_height = h if isExpand else 0
+            self._set_card_height(self.card.height() + self._expand_height)
+            self.verticalScrollBar().setValue(0)
+            self.card.expandButton.setAngle(180 if isExpand else 0)
+            self.card.update()
+            self.borderWidget.update()
+            return
+
+        self._heightAni.stop()
+        start_h = max(0, min(h, self._expand_height))
+        end_h = h if isExpand else 0
+        duration = self.EXPAND_MS if isExpand else self.COLLAPSE_MS
+
+        self._ensure_opacity_effect(start_h / float(h) if h > 0 else (0.0 if isExpand else 1.0))
+        self._heightAni.setDuration(duration)
+        self._heightAni.setStartValue(start_h)
+        self._heightAni.setEndValue(end_h)
+        self._heightAni.start()
+        self._animate_chevron(isExpand, duration)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # Only recompute expanded height when width changes while idle; never
+        # override height mid-animation when _set_expand_height resizes us.
+        if (self.isExpand
+                and self._heightAni.state() != QAbstractAnimation.Running
+                and e.size().width() != e.oldSize().width()):
+            self._adjustViewSize()
+
+    def hideEvent(self, e):
+        if self._heightAni.state() == QAbstractAnimation.Running:
+            self._heightAni.stop()
+            self._on_expand_finished()
+        super().hideEvent(e)
+
+
 class ClickableCard(SimpleCardWidget):
     """可点击的卡片，整个区域可点击，带悬停效果和右侧图标。"""
 
     def __init__(self, parent=None):
         self._hover = False  # 必须在 super().__init__ 之前初始化，因为父类会调用 _normalBackgroundColor()
         super().__init__(parent)
+        self.setBorderRadius(6)
         self.setCursor(QCursor(Qt.PointingHandCursor))
 
     def enterEvent(self, event):
@@ -235,11 +532,15 @@ class ThemeColorPicker(QWidget):
 
     def _refresh(self, *_):
         """刷新色块选中态：当前色加高亮描边。"""
+        if not shiboken6.isValid(self):
+            return
         cur = str(settings.theme_color).upper()
         border_hi = "#FFFFFF" if isDarkTheme() else "#1A1A1A"
         idle_border = "#555555" if isDarkTheme() else "rgba(128,128,128,0.45)"
         idle_hover = "#757575" if isDarkTheme() else "rgba(128,128,128,0.85)"
         for btn in self._swatches:
+            if not shiboken6.isValid(btn):
+                continue
             c = btn.property("swatch_color")
             if c.upper() == cur:
                 btn.setStyleSheet(
@@ -270,75 +571,92 @@ class ThemeColorPicker(QWidget):
             self._apply(dlg.color.name())
 
 
+class _SettingsCanvas(QWidget):
+    """Scroll content widget that resizes to its new layout height BEFORE QVBoxLayout runs.
+
+    In Qt's QScrollArea, a child changing fixed height posts QEvent.LayoutRequest
+    to the content widget, and QVBoxLayout lays out children into the OLD height
+    before QScrollArea grows the content widget one pass later — squeezing sibling
+    cards upward and causing a visible overlap/twitch during expand animations.
+    Resizing to the exact required height right at the start of LayoutRequest
+    ensures every single animation frame lays out directly into the true height.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._syncing_height = False
+
+    def sync_height(self):
+        """Resize the scroll canvas synchronously to match the current layout height."""
+        if self._syncing_height:
+            return
+        lay = self.layout()
+        if lay is None:
+            return
+        self._syncing_height = True
+        try:
+            lay.invalidate()
+            w = self.width()
+            if w > 0 and lay.hasHeightForWidth():
+                req_h = max(lay.heightForWidth(w), lay.totalMinimumSize().height())
+            else:
+                req_h = lay.totalMinimumSize().height()
+            vp = self.parentWidget()
+            vp_h = vp.height() if vp is not None else 0
+            target_h = max(vp_h, req_h)
+            if target_h > 0 and self.height() != target_h:
+                self.resize(self.width(), target_h)
+        finally:
+            self._syncing_height = False
+
+    def event(self, e):
+        if e.type() == QEvent.LayoutRequest:
+            self.sync_height()
+        return super().event(e)
+
+
 class SettingsView(ScrollArea):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("settingsView")
-        self.view = QWidget(self)
+        self.view = _SettingsCanvas(self)
+        root = QVBoxLayout(self.view)
+        root.setContentsMargins(28, 22, 28, 28)
+        root.setSpacing(6)
         self.setWidget(self.view)
         self.setWidgetResizable(True)
         self.enableTransparentBackground()
+        pageTitle = SubtitleLabel(L("设置", "Settings"), self.view)
+        root.addWidget(pageTitle)
+        root.addSpacing(8)
 
-        root = QVBoxLayout(self.view)
-        root.setContentsMargins(28, 22, 28, 28)
-        root.setSpacing(14)
-        root.addWidget(SubtitleLabel(L("设置", "Settings"), self.view))
+        def _add_section(title_text: str, *, first: bool = False):
+            if not first:
+                root.addSpacing(14)
+            hdr = StrongBodyLabel(title_text, self.view)
+            root.addWidget(hdr)
+            root.addSpacing(2)
 
-        # 外观
-        appear = SimpleCardWidget(self.view)
-        al = QVBoxLayout(appear)
-        al.setContentsMargins(20, 16, 20, 16)
-        al.setSpacing(4)
-        al.addWidget(StrongBodyLabel(L("外观", "Appearance"), appear))
+        # ── 外观 ────────────────────────────────────────────────────────────
+        _add_section(L("外观", "Appearance"), first=True)
+
         self.darkSwitch = SwitchButton()
         self.darkSwitch.setChecked(settings.theme == "dark")
         self.darkSwitch.checkedChanged.connect(self._theme_changed)
-        al.addWidget(SettingRow(L("深色模式", "Dark mode"),
-                                L("Fluent 深色主题", "Fluent dark theme"), self.darkSwitch, appear))
-        self.colorPicker = ThemeColorPicker(appear)
-        al.addWidget(SettingRow(L("主题颜色", "Theme color"),
-                                L("按钮、进度环等强调色，选择后立即生效",
-                                  "Accent color for buttons and highlights; applies instantly"),
-                                self.colorPicker, appear))
-        self.animationSwitch = SwitchButton()
-        self.animationSwitch.setChecked(bool(settings.animations_enabled))
-        self.animationSwitch.checkedChanged.connect(self._animation_changed)
-        al.addWidget(SettingRow(
-            L("页面动画", "Page animations"),
-            L("启用页面切换和控件依次浮现效果",
-              "Enable page transitions and staggered control reveals"),
-            self.animationSwitch, appear))
-        self.traySwitch = SwitchButton()
-        self.traySwitch.setChecked(settings.minimize_to_tray)
-        self.traySwitch.checkedChanged.connect(
-            lambda v: self._save_bool_setting(
-                self.traySwitch, "minimize_to_tray", v))
-        al.addWidget(SettingRow(L("关闭时最小化到托盘", "Minimize to tray on close"),
-                                L("关闭窗口时程序将驻留系统托盘", "Keep app running in system tray when closing window"), self.traySwitch, appear))
-        self.autoStartSwitch = SwitchButton()
-        self.autoStartSwitch.setEnabled(autostart.is_supported())
-        self.autoStartSwitch.setChecked(self._read_autostart_state())
-        self.autoStartSwitch.checkedChanged.connect(self._autostart_changed)
-        al.addWidget(SettingRow(
-            L("开机自启动", "Launch at startup"),
-            L("登录系统时自动启动 FlowBench（开启托盘驻留时将静默启动到托盘）",
-              "Automatically launch FlowBench on system sign-in (starts silently in tray when minimize-to-tray is enabled)"),
-            self.autoStartSwitch, appear))
-        self.autoUpdateSwitch = SwitchButton()
-        self.autoUpdateSwitch.setChecked(settings.auto_check_updates)
-        self.autoUpdateSwitch.checkedChanged.connect(
-            lambda v: self._save_bool_setting(
-                self.autoUpdateSwitch, "auto_check_updates", v))
-        al.addWidget(SettingRow(L("启动时自动检查更新", "Auto-check for updates on launch"),
-                                L("发现新版本时弹窗提示", "Show notification when new version is available"), self.autoUpdateSwitch, appear))
-        self.chinaMirrorSwitch = SwitchButton()
-        self.chinaMirrorSwitch.setChecked(bool(settings.china_mirror))
-        self.chinaMirrorSwitch.checkedChanged.connect(self._china_mirror_changed)
-        al.addWidget(SettingRow(
-            L("中国大陆镜像", "Mainland China mirror"),
-            L("优先使用 Gitee 镜像（https://gitee.com/flowbench-org/flowbench）检查更新与下载插件",
-              "Prefer the Gitee mirror (https://gitee.com/flowbench-org/flowbench) for update checks and marketplace plugins"),
-            self.chinaMirrorSwitch, appear))
+        root.addWidget(FluentSettingCard(
+            FluentIcon.CONSTRACT,
+            L("深色模式", "Dark mode"),
+            L("切换浅色或深色 Fluent 主题", "Switch between light and dark Fluent theme"),
+            self.darkSwitch, self.view))
+
+        self.colorPicker = ThemeColorPicker(self.view)
+        root.addWidget(FluentSettingCard(
+            FluentIcon.PALETTE,
+            L("主题颜色", "Theme color"),
+            L("按钮、进度环等强调色，选择后立即生效",
+              "Accent color for buttons and highlights; applies instantly"),
+            self.colorPicker, self.view))
+
         self.langCombo = ComboBox()
         self.langCombo.addItems([
             L("跟随系统", "Auto (system)"),
@@ -348,74 +666,82 @@ class SettingsView(ScrollArea):
         self.langCombo.setCurrentIndex(
             {"auto": 0, "zh-CN": 1, "en-US": 2}.get(settings.language, 0))
         self.langCombo.currentIndexChanged.connect(self._lang_changed)
-        al.addWidget(SettingRow(L("界面语言", "Language"),
-                                L("跟随系统语言自动选择（默认）", "Auto-follow system language (default)"), self.langCombo, appear))
-        root.addWidget(appear)
+        root.addWidget(FluentSettingCard(
+            FluentIcon.LANGUAGE,
+            L("界面语言", "Language"),
+            L("跟随系统语言自动选择（默认）", "Auto-follow system language (default)"),
+            self.langCombo, self.view))
 
-        # 默认参数
-        defaults = SimpleCardWidget(self.view)
-        dl = QVBoxLayout(defaults)
-        dl.setContentsMargins(20, 16, 20, 16)
-        dl.setSpacing(4)
-        dl.addWidget(StrongBodyLabel(L("默认参数", "Defaults"), defaults))
-        self.threadSpin = SpinBox()
-        self.threadSpin.setRange(1, 1024)
-        self.threadSpin.setValue(settings.default_threads)
-        self.threadSpin.valueChanged.connect(
-            lambda v: self._save_int_setting(self.threadSpin, "default_threads", v))
-        dl.addWidget(SettingRow(L("默认并发线程", "Default concurrency"),
-                                L("新会话的初始线程数", "Initial thread count"), self.threadSpin, defaults))
-        self.timeoutSpin = SpinBox()
-        self.timeoutSpin.setRange(500, 60000)
-        self.timeoutSpin.setValue(settings.default_timeout_ms)
-        self.timeoutSpin.setSingleStep(500)
-        self.timeoutSpin.valueChanged.connect(
-            lambda v: self._save_int_setting(
-                self.timeoutSpin, "default_timeout_ms", v))
-        dl.addWidget(SettingRow(L("超时(ms)", "Timeout (ms)"),
-                                L("单请求超时时间", "Per-request timeout"), self.timeoutSpin, defaults))
-        self.rateSpin = SpinBox()
-        self.rateSpin.setRange(1, 100000)
-        self.rateSpin.setValue(settings.default_rate)
-        self.rateSpin.valueChanged.connect(
-            lambda v: self._save_int_setting(self.rateSpin, "default_rate", v))
-        dl.addWidget(SettingRow(L("默认速率上限(QPS)", "Default rate cap"),
-                                L("令牌桶填充速率", "Token bucket fill rate"), self.rateSpin, defaults))
-        self.durationSpin = SpinBox()
-        self.durationSpin.setRange(1, 3600)
-        self.durationSpin.setValue(settings.default_duration)
-        self.durationSpin.valueChanged.connect(
-            lambda v: self._save_int_setting(
-                self.durationSpin, "default_duration", v))
-        dl.addWidget(SettingRow(L("默认持续时间(秒)", "Default duration (s)"),
-                                L("新会话的初始测试时长", "Initial test duration for new sessions"),
-                                self.durationSpin, defaults))
-        self.packetSizeSpin = SpinBox()
-        self.packetSizeSpin.setRange(1, 1024 * 1024)
-        self.packetSizeSpin.setSingleStep(64)
-        self.packetSizeSpin.setValue(settings.default_packet_size)
-        self.packetSizeSpin.valueChanged.connect(
-            lambda v: self._save_int_setting(
-                self.packetSizeSpin, "default_packet_size", v))
-        dl.addWidget(SettingRow(L("默认报文大小(字节)", "Default packet size (bytes)"),
-                                L("TCP、UDP 与插件协议的发送载荷大小",
-                                  "Payload size for TCP, UDP and plugin protocols"),
-                                self.packetSizeSpin, defaults))
-        # Same width for every number box so the right-hand column lines up
-        # (each SpinBox otherwise sizes itself to its own range).
-        default_spins = (self.threadSpin, self.timeoutSpin, self.rateSpin,
-                         self.durationSpin, self.packetSizeSpin)
-        spin_width = max(spin.sizeHint().width() for spin in default_spins)
-        for spin in default_spins:
-            spin.setFixedWidth(spin_width)
-        root.addWidget(defaults)
+        # ── 常规（可展开分组卡片）────────────────────────────────────────────
+        _add_section(L("常规", "General"))
 
-        # 压测引擎：只影响 HTTP/HTTPS，TCP、UDP、ICMP 和插件协议始终用 Python 引擎
-        engineCard = SimpleCardWidget(self.view)
-        el = QVBoxLayout(engineCard)
-        el.setContentsMargins(20, 16, 20, 16)
-        el.setSpacing(4)
-        el.addWidget(StrongBodyLabel(L("压测引擎", "Load engine"), engineCard))
+        self.windowExpandCard = FluentExpandCard(
+            FluentIcon.POWER_BUTTON,
+            L("窗口与启动", "Window & startup"),
+            L("托盘驻留、开机自启动、页面过渡动画",
+              "Tray behavior, launch at startup, page animations"),
+            self.view)
+        self.traySwitch = SwitchButton()
+        self.traySwitch.setChecked(settings.minimize_to_tray)
+        self.traySwitch.checkedChanged.connect(
+            lambda v: self._save_bool_setting(
+                self.traySwitch, "minimize_to_tray", v))
+        self.windowExpandCard.add_item(
+            L("关闭时最小化到托盘", "Minimize to tray on close"),
+            L("关闭窗口时程序将驻留系统托盘",
+              "Keep app running in system tray when closing window"),
+            self.traySwitch)
+
+        self.autoStartSwitch = SwitchButton()
+        self.autoStartSwitch.setEnabled(autostart.is_supported())
+        self.autoStartSwitch.setChecked(self._read_autostart_state())
+        self.autoStartSwitch.checkedChanged.connect(self._autostart_changed)
+        self.windowExpandCard.add_item(
+            L("开机自启动", "Launch at startup"),
+            L("登录系统时自动启动 FlowBench（开启托盘驻留时将静默启动到托盘）",
+              "Automatically launch FlowBench on system sign-in (starts silently in tray when minimize-to-tray is enabled)"),
+            self.autoStartSwitch)
+
+        self.animationSwitch = SwitchButton()
+        self.animationSwitch.setChecked(bool(settings.animations_enabled))
+        self.animationSwitch.checkedChanged.connect(self._animation_changed)
+        self.windowExpandCard.add_item(
+            L("页面动画", "Page animations"),
+            L("启用 Windows 11 风格页面切换与卡片展开动画",
+              "Enable Windows 11-style page transition and card expand animations"),
+            self.animationSwitch)
+        root.addWidget(self.windowExpandCard)
+
+        self.updateExpandCard = FluentExpandCard(
+            FluentIcon.UPDATE,
+            L("更新与网络镜像", "Updates & mirror"),
+            L("启动时自动检查更新、中国大陆镜像（Gitee）",
+              "Auto-check for updates on launch, Mainland China mirror (Gitee)"),
+            self.view)
+        self.autoUpdateSwitch = SwitchButton()
+        self.autoUpdateSwitch.setChecked(settings.auto_check_updates)
+        self.autoUpdateSwitch.checkedChanged.connect(
+            lambda v: self._save_bool_setting(
+                self.autoUpdateSwitch, "auto_check_updates", v))
+        self.updateExpandCard.add_item(
+            L("启动时自动检查更新", "Auto-check for updates on launch"),
+            L("发现新版本时弹窗提示，支持后台下载更新",
+              "Show notification when a new version is available, with background download support"),
+            self.autoUpdateSwitch)
+
+        self.chinaMirrorSwitch = SwitchButton()
+        self.chinaMirrorSwitch.setChecked(bool(settings.china_mirror))
+        self.chinaMirrorSwitch.checkedChanged.connect(self._china_mirror_changed)
+        self.updateExpandCard.add_item(
+            L("中国大陆镜像", "Mainland China mirror"),
+            L("优先使用 Gitee 镜像（https://gitee.com/flowbench-org/flowbench）检查更新与下载插件",
+              "Prefer the Gitee mirror (https://gitee.com/flowbench-org/flowbench) for update checks and marketplace plugins"),
+            self.chinaMirrorSwitch)
+        root.addWidget(self.updateExpandCard)
+
+        # ── 压测与引擎 ──────────────────────────────────────────────────────
+        _add_section(L("压测与引擎", "Load testing & engine"))
+
         self.engineCombo = ComboBox()
         self.engineCombo.addItems([
             L("自动（推荐）", "Auto (recommended)"),
@@ -424,43 +750,111 @@ class SettingsView(ScrollArea):
         ])
         self.engineCombo.setCurrentIndex(_engine_index(settings.engine))
         self.engineCombo.currentIndexChanged.connect(self._engine_changed)
-        el.addWidget(SettingRow(
-            L("引擎选择", "Engine"),
-            L("自动：找到原生引擎就用它，否则用 Python 引擎。只影响 HTTP/HTTPS；"
-              "TCP、UDP、ICMP 和插件协议始终使用 Python 引擎。",
-              "Auto uses the native engine when it is found, else the Python engine. "
-              "Only HTTP/HTTPS; TCP, UDP, ICMP and plugin protocols always use the Python engine."),
-            self.engineCombo, engineCard))
-        self.engineStatus = CaptionLabel("", engineCard)
-        self.engineStatus.setWordWrap(True)
-        el.addWidget(self.engineStatus)
-        root.addWidget(engineCard)
+        self.engineStatus = _muted_caption("", self.view)
+        root.addWidget(FluentSettingCard(
+            FluentIcon.SPEED_HIGH,
+            L("压测引擎", "Load engine"),
+            L("自动：找到原生引擎就用它，否则用 Python 引擎（仅影响 HTTP/HTTPS；TCP、UDP、ICMP 和插件协议始终使用 Python 引擎）。",
+              "Auto uses the native engine when found, else Python (HTTP/HTTPS only; TCP, UDP, ICMP and plugins always use Python)."),
+            self.engineCombo, self.view, extra_below=self.engineStatus))
         self._refresh_engine_status()
 
-        # MCP 服务器（AI Agent 接入）
-        mcpCard = SimpleCardWidget(self.view)
-        ml = QVBoxLayout(mcpCard)
-        ml.setContentsMargins(20, 16, 20, 16)
-        ml.setSpacing(6)
-        ml.addWidget(StrongBodyLabel(L("MCP 服务器（AI Agent）", "MCP Server (AI Agent)"), mcpCard))
+        self.defaultsExpandCard = FluentExpandCard(
+            FluentIcon.ALIGNMENT,
+            L("默认压测参数", "Default test parameters"),
+            L("并发线程、超时时间、速率上限、持续时间、报文大小",
+              "Concurrency, timeout, rate cap, duration, packet size"),
+            self.view)
+        self.threadSpin = SpinBox()
+        self.threadSpin.setRange(1, 1024)
+        self.threadSpin.setValue(settings.default_threads)
+        self.threadSpin.valueChanged.connect(
+            lambda v: self._save_int_setting(self.threadSpin, "default_threads", v))
+        self.defaultsExpandCard.add_item(
+            L("默认并发线程", "Default concurrency"),
+            L("新会话的初始线程数", "Initial thread count"),
+            self.threadSpin)
+
+        self.timeoutSpin = SpinBox()
+        self.timeoutSpin.setRange(500, 60000)
+        self.timeoutSpin.setValue(settings.default_timeout_ms)
+        self.timeoutSpin.setSingleStep(500)
+        self.timeoutSpin.valueChanged.connect(
+            lambda v: self._save_int_setting(
+                self.timeoutSpin, "default_timeout_ms", v))
+        self.defaultsExpandCard.add_item(
+            L("超时(ms)", "Timeout (ms)"),
+            L("单请求超时时间", "Per-request timeout"),
+            self.timeoutSpin)
+
+        self.rateSpin = SpinBox()
+        self.rateSpin.setRange(1, 100000)
+        self.rateSpin.setValue(settings.default_rate)
+        self.rateSpin.valueChanged.connect(
+            lambda v: self._save_int_setting(self.rateSpin, "default_rate", v))
+        self.defaultsExpandCard.add_item(
+            L("默认速率上限(QPS)", "Default rate cap"),
+            L("令牌桶填充速率", "Token bucket fill rate"),
+            self.rateSpin)
+
+        self.durationSpin = SpinBox()
+        self.durationSpin.setRange(1, 3600)
+        self.durationSpin.setValue(settings.default_duration)
+        self.durationSpin.valueChanged.connect(
+            lambda v: self._save_int_setting(
+                self.durationSpin, "default_duration", v))
+        self.defaultsExpandCard.add_item(
+            L("默认持续时间(秒)", "Default duration (s)"),
+            L("新会话的初始测试时长", "Initial test duration for new sessions"),
+            self.durationSpin)
+
+        self.packetSizeSpin = SpinBox()
+        self.packetSizeSpin.setRange(1, 1024 * 1024)
+        self.packetSizeSpin.setSingleStep(64)
+        self.packetSizeSpin.setValue(settings.default_packet_size)
+        self.packetSizeSpin.valueChanged.connect(
+            lambda v: self._save_int_setting(
+                self.packetSizeSpin, "default_packet_size", v))
+        self.defaultsExpandCard.add_item(
+            L("默认报文大小(字节)", "Default packet size (bytes)"),
+            L("TCP、UDP 与插件协议的发送载荷大小",
+              "Payload size for TCP, UDP and plugin protocols"),
+            self.packetSizeSpin)
+
+        # Same width for every number box so the right-hand column lines up
+        # (each SpinBox otherwise sizes itself to its own range).
+        default_spins = (self.threadSpin, self.timeoutSpin, self.rateSpin,
+                         self.durationSpin, self.packetSizeSpin)
+        spin_width = max(spin.sizeHint().width() for spin in default_spins)
+        for spin in default_spins:
+            spin.setFixedWidth(spin_width)
+        root.addWidget(self.defaultsExpandCard)
+
+        # ── 高级 ────────────────────────────────────────────────────────────
+        _add_section(L("高级", "Advanced"))
+
+        self.mcpExpandCard = FluentExpandCard(
+            FluentIcon.ROBOT,
+            L("MCP 服务器（AI Agent）", "MCP Server (AI Agent)"),
+            L("允许 AI Agent（Claude、Codex、Antigravity 等）通过本地 Streamable HTTP 或 stdio 接入",
+              "Allow AI agents (Claude, Codex, Antigravity, etc.) over local Streamable HTTP or stdio"),
+            self.view)
         self.mcpSwitch = SwitchButton()
         self.mcpSwitch.setChecked(bool(settings.mcp_enabled))
         self.mcpSwitch.checkedChanged.connect(self._mcp_toggled)
-        ml.addWidget(SettingRow(
-            L("启用内置 HTTP MCP 服务器", "Enable built-in HTTP MCP server"),
-            L("允许 AI Agent（Claude、Codex、Antigravity 等）通过本地 Streamable HTTP 接口调用 FlowBench 的全部功能。",
-              "Allow AI agents (Claude, Codex, Antigravity, etc.) to call all FlowBench features over local Streamable HTTP."),
-            self.mcpSwitch, mcpCard))
+        self.mcpExpandCard.add_header_widget(self.mcpSwitch)
+
         self.mcpPortSpin = SpinBox()
         self.mcpPortSpin.setRange(1024, 65535)
         self.mcpPortSpin.setValue(int(settings.mcp_port or 8765))
         self.mcpPortSpin.valueChanged.connect(self._mcp_port_changed)
-        ml.addWidget(SettingRow(
+        self.mcpExpandCard.add_item(
             L("监听端口", "Listen port"),
             L("仅监听本机回环 127.0.0.1；修改后若服务运行中将自动重启。",
               "Listens on loopback 127.0.0.1 only; restarts automatically if currently running."),
-            self.mcpPortSpin, mcpCard))
-        token_wrap = QWidget(mcpCard)
+            self.mcpPortSpin)
+
+        token_wrap = QWidget(self.mcpExpandCard.view)
         token_row = QHBoxLayout(token_wrap)
         token_row.setContentsMargins(0, 0, 0, 0)
         token_row.setSpacing(6)
@@ -473,159 +867,177 @@ class SettingsView(ScrollArea):
         self.mcpGenTokenBtn.clicked.connect(self._mcp_generate_token)
         token_row.addWidget(self.mcpTokenEdit)
         token_row.addWidget(self.mcpGenTokenBtn)
-        ml.addWidget(SettingRow(
+        self.mcpExpandCard.add_item(
             L("访问令牌（可选）", "Access token (optional)"),
             L("配置后，HTTP MCP 客户端需在请求头携带 Authorization: Bearer <令牌>。",
               "When set, HTTP MCP clients must send Authorization: Bearer <token>."),
-            token_wrap, mcpCard))
-        self.mcpStatusLabel = CaptionLabel("", mcpCard)
-        self.mcpStatusLabel.setWordWrap(True)
-        ml.addWidget(self.mcpStatusLabel)
+            token_wrap)
+
+        mcpFooter = QWidget(self.mcpExpandCard.view)
+        mfLay = QVBoxLayout(mcpFooter)
+        mfLay.setContentsMargins(0, 0, 0, 0)
+        mfLay.setSpacing(8)
+        self.mcpStatusLabel = _muted_caption("", mcpFooter)
+        mfLay.addWidget(self.mcpStatusLabel)
         mcpBtns = QHBoxLayout()
-        self.copyMcpStdioBtn = PushButton(L("复制 stdio 配置", "Copy stdio config"), mcpCard)
+        mcpBtns.setContentsMargins(0, 0, 0, 0)
+        mcpBtns.setSpacing(8)
+        self.copyMcpStdioBtn = PushButton(L("复制 stdio 配置", "Copy stdio config"), mcpFooter)
         self.copyMcpStdioBtn.clicked.connect(lambda: self._copy_mcp_config("stdio"))
-        self.copyMcpHttpBtn = PushButton(L("复制 HTTP 配置", "Copy HTTP config"), mcpCard)
+        self.copyMcpHttpBtn = PushButton(L("复制 HTTP 配置", "Copy HTTP config"), mcpFooter)
         self.copyMcpHttpBtn.clicked.connect(lambda: self._copy_mcp_config("http"))
         mcpBtns.addWidget(self.copyMcpStdioBtn)
         mcpBtns.addWidget(self.copyMcpHttpBtn)
         mcpBtns.addStretch(1)
-        ml.addLayout(mcpBtns)
-        root.addWidget(mcpCard)
+        mfLay.addLayout(mcpBtns)
+        self.mcpExpandCard.add_footer(mcpFooter)
+        root.addWidget(self.mcpExpandCard)
         self._refresh_mcp_status()
 
-        # 设置备份与恢复（仅处理安全偏好，不导出授权目标、Token 或插件私有数据）
-        dataCard = SimpleCardWidget(self.view)
-        dataLay = QVBoxLayout(dataCard)
-        dataLay.setContentsMargins(20, 16, 20, 16)
-        dataLay.setSpacing(6)
-        dataLay.addWidget(StrongBodyLabel(L("备份与诊断", "Backup & Diagnostics"), dataCard))
-        safeHint = CaptionLabel(L(
+        self.dataExpandCard = FluentExpandCard(
+            FluentIcon.SAVE,
+            L("备份与诊断", "Backup & Diagnostics"),
+            L("导出/恢复安全偏好、恢复默认、复制脱敏诊断摘要",
+              "Export/restore safe preferences, reset defaults, copy diagnostics"),
+            self.view)
+        dataFooter = QWidget(self.dataExpandCard.view)
+        dfLay = QVBoxLayout(dataFooter)
+        dfLay.setContentsMargins(0, 0, 0, 0)
+        dfLay.setSpacing(10)
+        safeHint = _muted_caption(L(
             "备份仅包含外观、语言、默认测试参数、托盘和更新偏好；"
             "不会包含授权目标、上次测试、访问令牌、插件私有数据或搜索历史。",
             "Backups contain only appearance, language, test defaults, tray and update preferences; "
             "authorized targets, previous tests, access tokens, private plugin data and search history are excluded."),
-            dataCard)
-        safeHint.setWordWrap(True)
-        dataLay.addWidget(safeHint)
+            dataFooter)
+        dfLay.addWidget(safeHint)
         dataButtons = QHBoxLayout()
-        self.backupSettingsBtn = PushButton(L("导出设置备份…", "Export Settings…"), dataCard)
+        dataButtons.setContentsMargins(0, 0, 0, 0)
+        dataButtons.setSpacing(8)
+        self.backupSettingsBtn = PushButton(L("导出设置备份…", "Export Settings…"), dataFooter)
         self.backupSettingsBtn.clicked.connect(self._export_settings_backup)
-        self.restoreSettingsBtn = PushButton(L("恢复设置备份…", "Restore Settings…"), dataCard)
+        self.restoreSettingsBtn = PushButton(L("恢复设置备份…", "Restore Settings…"), dataFooter)
         self.restoreSettingsBtn.clicked.connect(self._import_settings_backup)
-        self.resetPreferencesBtn = PushButton(L("恢复偏好默认", "Reset Preferences"), dataCard)
+        self.resetPreferencesBtn = PushButton(L("恢复偏好默认", "Reset Preferences"), dataFooter)
         self.resetPreferencesBtn.clicked.connect(self._reset_preferences)
-        self.copyDiagnosticsBtn = PushButton(L("复制诊断摘要", "Copy Diagnostics"), dataCard)
+        self.copyDiagnosticsBtn = PushButton(L("复制诊断摘要", "Copy Diagnostics"), dataFooter)
         self.copyDiagnosticsBtn.clicked.connect(self._copy_diagnostic_summary)
         dataButtons.addWidget(self.backupSettingsBtn)
         dataButtons.addWidget(self.restoreSettingsBtn)
         dataButtons.addWidget(self.resetPreferencesBtn)
         dataButtons.addWidget(self.copyDiagnosticsBtn)
         dataButtons.addStretch(1)
-        dataLay.addLayout(dataButtons)
-        root.addWidget(dataCard)
+        dfLay.addLayout(dataButtons)
+        self.dataExpandCard.add_footer(dataFooter)
+        root.addWidget(self.dataExpandCard)
 
-        # 日志
-        logcard = SimpleCardWidget(self.view)
-        ll = QVBoxLayout(logcard)
-        ll.setContentsMargins(20, 16, 20, 16)
-        ll.setSpacing(4)
-        ll.addWidget(StrongBodyLabel(L("审计日志", "Audit Log"), logcard))
-        self.logPathLabel = CaptionLabel(log.file_path, logcard)
-        self.logPathLabel.setWordWrap(True)
-        ll.addWidget(self.logPathLabel)
-        brow = QHBoxLayout()
-        self.exportBtn = PushButton(L("导出日志", "Export Log"), logcard)
+        # 审计日志
+        logBtnsWrap = QWidget(self.view)
+        logBtns = QHBoxLayout(logBtnsWrap)
+        logBtns.setContentsMargins(0, 0, 0, 0)
+        logBtns.setSpacing(8)
+        self.exportBtn = PushButton(L("导出日志", "Export Log"), logBtnsWrap)
         self.exportBtn.clicked.connect(self._export)
-        self.openBtn = PushButton(L("打开日志目录", "Open Log Folder"), logcard)
+        self.openBtn = PushButton(L("打开日志目录", "Open Log Folder"), logBtnsWrap)
         self.openBtn.clicked.connect(self._open_dir)
-        brow.addWidget(self.exportBtn)
-        brow.addWidget(self.openBtn)
-        brow.addStretch(1)
-        ll.addLayout(brow)
-        root.addWidget(logcard)
+        logBtns.addWidget(self.exportBtn)
+        logBtns.addWidget(self.openBtn)
+        logCard = FluentSettingCard(
+            FluentIcon.DOCUMENT,
+            L("审计日志", "Audit Log"),
+            log.file_path,
+            logBtnsWrap, self.view)
+        self.logPathLabel = logCard.descLabel
+        root.addWidget(logCard)
 
-        # 关于
-        about = SimpleCardWidget(self.view)
-        bl = QVBoxLayout(about)
-        bl.setContentsMargins(20, 16, 20, 16)
-        bl.addWidget(StrongBodyLabel(L("关于", "About"), about))
-        ver_row = QHBoxLayout()
-        ver_row.setContentsMargins(0, 0, 0, 0)
-        ver_row.setSpacing(8)
-        ver_row.addWidget(BodyLabel(f"FlowBench v{APP_VERSION}", about))
+        # ── 关于 ────────────────────────────────────────────────────────────
+        _add_section(L("关于", "About"))
+
         self._available_update = None
-        self.newVersionBadge = QPushButton(about)
+        self.newVersionBadge = QPushButton(self.view)
         self.newVersionBadge.setObjectName("settingsNewVersionBadge")
         self.newVersionBadge.setCursor(QCursor(Qt.PointingHandCursor))
         self.newVersionBadge.setStyleSheet(version_badge_stylesheet(isDarkTheme(), clickable=True))
         self.newVersionBadge.clicked.connect(self._open_available_update)
         self.newVersionBadge.hide()
-        ver_row.addWidget(self.newVersionBadge)
-        ver_row.addStretch(1)
-        bl.addLayout(ver_row)
         qconfig.themeChanged.connect(self._refresh_update_badge_style)
-        bl.addWidget(CaptionLabel(L("仅用于合法授权的性能测试。", "For legally authorized testing only."), about))
-        brow = QHBoxLayout()
-        self.disclaimerBtn = PushButton(L("查看免责声明", "View Disclaimer"), about)
-        self.disclaimerBtn.clicked.connect(lambda: DisclaimerDialog(self.window()).exec())
-        self.updateBtn = PushButton(L("检查更新", "Check for Updates"), about)
-        self.updateBtn.clicked.connect(self._check_update)
-        brow.addWidget(self.disclaimerBtn)
-        brow.addWidget(self.updateBtn)
-        brow.addStretch(1)
-        bl.addLayout(brow)
-        root.addWidget(about)
 
-        # 安卓伴侣应用下载（可点击卡片，整个区域跳转）
+        aboutBtnsWrap = QWidget(self.view)
+        aboutBtns = QHBoxLayout(aboutBtnsWrap)
+        aboutBtns.setContentsMargins(0, 0, 0, 0)
+        aboutBtns.setSpacing(8)
+        self.disclaimerBtn = PushButton(L("查看免责声明", "View Disclaimer"), aboutBtnsWrap)
+        self.disclaimerBtn.clicked.connect(lambda: DisclaimerDialog(self.window()).exec())
+        self.updateBtn = PushButton(L("检查更新", "Check for Updates"), aboutBtnsWrap)
+        self.updateBtn.clicked.connect(self._check_update)
+        aboutBtns.addWidget(self.disclaimerBtn)
+        aboutBtns.addWidget(self.updateBtn)
+        root.addWidget(FluentSettingCard(
+            FluentIcon.INFO,
+            f"FlowBench v{APP_VERSION}",
+            L("仅用于合法授权的性能测试。", "For legally authorized testing only."),
+            aboutBtnsWrap, self.view, title_extra=self.newVersionBadge))
+
+        # 安卓伴侣应用下载（可点击卡片，保持直接位于 authorCard 上方）
         self.androidAppCard = ClickableCard(self.view)
+        self.androidAppCard.setMinimumHeight(68)
         self.androidAppCard.clicked.connect(self._open_android_app_url)
         anl = QHBoxLayout(self.androidAppCard)
-        anl.setContentsMargins(20, 16, 20, 16)
-        anl.setSpacing(12)
-        # 左侧：安卓伴侣应用信息
+        anl.setContentsMargins(16, 12, 20, 12)
+        anl.setSpacing(16)
+        androidLeadIcon = IconWidget(PHONE_WIN11_ICON, self.androidAppCard)
+        androidLeadIcon.setFixedSize(16, 16)
+        anl.addWidget(androidLeadIcon, 0, Qt.AlignVCenter)
         android_col = QVBoxLayout()
+        android_col.setContentsMargins(0, 0, 0, 0)
         android_col.setSpacing(2)
-        android_col.addWidget(StrongBodyLabel(
+        android_title_row = QHBoxLayout()
+        android_title_row.setContentsMargins(0, 0, 0, 0)
+        android_title_row.setSpacing(8)
+        android_title_row.addWidget(BodyLabel(
             L("安卓伴侣应用下载", "Android Companion App Download"),
             self.androidAppCard))
-        android_name = BodyLabel(ANDROID_APP_NAME, self.androidAppCard)
-        android_name_font = QFont()
-        android_name_font.setPointSize(12)
-        android_name.setFont(android_name_font)
-        android_col.addWidget(android_name)
-        self.androidRepoLabel = CaptionLabel("", self.androidAppCard)
-        self.androidRepoLabel.setWordWrap(True)
+        android_name = _muted_caption(ANDROID_APP_NAME, self.androidAppCard)
+        android_name.setWordWrap(False)
+        android_title_row.addWidget(android_name)
+        android_title_row.addStretch(1)
+        android_col.addLayout(android_title_row)
+        self.androidRepoLabel = _muted_caption("", self.androidAppCard)
         android_col.addWidget(self.androidRepoLabel)
         self._refresh_android_repo_label()
         anl.addLayout(android_col, 1)
-        # 右侧：链接图标（自动适配主题色）
         self.androidLinkIcon = IconWidget(FluentIcon.LINK, self.androidAppCard)
-        self.androidLinkIcon.setFixedSize(24, 24)
+        self.androidLinkIcon.setFixedSize(16, 16)
         anl.addWidget(self.androidLinkIcon, 0, Qt.AlignVCenter)
         root.addWidget(self.androidAppCard)
 
-        # 作者（可点击卡片，整个区域跳转）
+        # 作者（可点击卡片，紧接在 androidAppCard 下方）
         self.authorCard = ClickableCard(self.view)
+        self.authorCard.setMinimumHeight(68)
         self.authorCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AUTHOR_URL)))
         aul = QHBoxLayout(self.authorCard)
-        aul.setContentsMargins(20, 16, 20, 16)
-        aul.setSpacing(12)
-        # 左侧：作者信息
+        aul.setContentsMargins(16, 12, 20, 12)
+        aul.setSpacing(16)
+        authorLeadIcon = IconWidget(FluentIcon.GITHUB, self.authorCard)
+        authorLeadIcon.setFixedSize(16, 16)
+        aul.addWidget(authorLeadIcon, 0, Qt.AlignVCenter)
         info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
         info_col.setSpacing(2)
-        info_col.addWidget(StrongBodyLabel(L("作者", "Author"), self.authorCard))
-        author_name = BodyLabel(AUTHOR_NAME, self.authorCard)
-        author_name_font = QFont()
-        author_name_font.setPointSize(12)
-        author_name.setFont(author_name_font)
-        info_col.addWidget(author_name)
-        gh_label = CaptionLabel(L(f"GitHub 主页：{AUTHOR_URL}", f"GitHub: {AUTHOR_URL}"), self.authorCard)
-        gh_label.setWordWrap(True)
+        author_title_row = QHBoxLayout()
+        author_title_row.setContentsMargins(0, 0, 0, 0)
+        author_title_row.setSpacing(8)
+        author_title_row.addWidget(BodyLabel(L("作者", "Author"), self.authorCard))
+        author_name = _muted_caption(AUTHOR_NAME, self.authorCard)
+        author_name.setWordWrap(False)
+        author_title_row.addWidget(author_name)
+        author_title_row.addStretch(1)
+        info_col.addLayout(author_title_row)
+        gh_label = _muted_caption(L(f"GitHub 主页：{AUTHOR_URL}", f"GitHub: {AUTHOR_URL}"), self.authorCard)
         info_col.addWidget(gh_label)
         aul.addLayout(info_col, 1)
-        # 右侧：链接图标（自动适配主题色）
         self.linkIcon = IconWidget(FluentIcon.LINK, self.authorCard)
-        self.linkIcon.setFixedSize(24, 24)
+        self.linkIcon.setFixedSize(16, 16)
         aul.addWidget(self.linkIcon, 0, Qt.AlignVCenter)
         root.addWidget(self.authorCard)
 
@@ -878,6 +1290,9 @@ class SettingsView(ScrollArea):
             text = L("未运行。也可以直接通过命令行运行 python mcp_server.py 以 stdio 模式接入 AI Agent。",
                      "Stopped. You can also connect AI agents over stdio using: python mcp_server.py")
         self.mcpStatusLabel.setText(text)
+        mcp_card = getattr(self, "mcpExpandCard", None)
+        if mcp_card is not None:
+            mcp_card.refresh_height()
 
     def _mcp_toggled(self, checked):
         enabled = bool(checked)

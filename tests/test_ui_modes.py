@@ -226,9 +226,9 @@ class UiModeTests(unittest.TestCase):
     def test_sidebar_icons_and_mcp_codex_text(self):
         from PySide6.QtGui import QImage, QPainter
         from qfluentwidgets import FluentIcon as FIF
-        from app.ui.icons import COLLAB_ICON, MONITOR_ICON, SERVER_ICON
+        from app.ui.icons import COLLAB_ICON, MONITOR_ICON, PHONE_WIN11_ICON, SERVER_ICON
 
-        for icon in (COLLAB_ICON, SERVER_ICON, MONITOR_ICON):
+        for icon in (COLLAB_ICON, SERVER_ICON, MONITOR_ICON, PHONE_WIN11_ICON):
             for theme, expect_light in ((Theme.LIGHT, False), (Theme.DARK, True)):
                 with self.subTest(icon=icon, theme=theme):
                     self.assertFalse(icon.icon(theme).isNull())

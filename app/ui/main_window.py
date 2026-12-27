@@ -3,18 +3,11 @@ import os
 import sys
 import threading
 
-from PySide6.QtCore import (QAbstractAnimation, QEasingCurve,
-                            QParallelAnimationGroup, QPoint,
-                            QPropertyAnimation, QSize, Qt, QTimer)
+from PySide6.QtCore import QAbstractAnimation, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView,
-                               QAbstractScrollArea, QAbstractSpinBox, QComboBox,
-                               QGraphicsOpacityEffect, QLabel, QLineEdit,
-                               QPlainTextEdit, QProgressBar, QSlider,
-                               QStackedWidget, QSystemTrayIcon, QTextEdit)
+from PySide6.QtWidgets import QAbstractScrollArea, QStackedWidget, QSystemTrayIcon
 from qfluentwidgets import FluentIcon as FIF
-from qfluentwidgets import (Action, FluentWindow, NavigationItemPosition,
-                            RoundMenu, SwitchButton)
+from qfluentwidgets import Action, FluentWindow, NavigationItemPosition, RoundMenu
 
 from app.services.settings import settings
 from app.ui.agent_view import AgentView
@@ -26,6 +19,7 @@ from app.ui.icons import COLLAB_ICON, MONITOR_ICON, SERVER_ICON
 from app.ui.market_view import MarketView
 from app.ui.mobile_view import MobileCompanionView
 from app.ui.monitor_view import MonitorView
+from app.ui.page_transition import TOTAL_DURATION_MS, Win11StackedWidget
 from app.ui.settings_view import SettingsView
 from app.ui.stress_view import StressView
 from app.ui import info_bar_fit
@@ -36,11 +30,7 @@ info_bar_fit.install()
 MON_ICON = MONITOR_ICON
 PLUGIN_ICON = getattr(FIF, "APPLICATION", FIF.DEVELOPER_TOOLS)
 MOBILE_ICON = FIF.CONNECT
-PAGE_EXIT_MS = 150
-PAGE_TRANSITION_MS = 520
-CONTROL_REVEAL_MS = 560
-MAX_STAGGER_SPAN_MS = 700
-REVEAL_WATCHDOG_MS = 1200
+PAGE_TRANSITION_MS = TOTAL_DURATION_MS
 
 
 def _get_icon_path():
@@ -62,9 +52,8 @@ class MainWindow(FluentWindow):
         self.setMinimumSize(self._minimum_size)
         self._first_show = True
         self._control_reveals = []
-        self._pending_reveal_interface = None
-        self._reveal_serial = 0
         self._page_animations_enabled = bool(settings.animations_enabled)
+        self._install_page_transition()
 
         def _report(percent, zh, en):
             if callable(on_progress):
@@ -85,11 +74,9 @@ class MainWindow(FluentWindow):
 
         _report(84, "配置导航与托盘...", "Configuring navigation & tray...")
         self.init_navigation()
-        self.stackedWidget.setAnimationEnabled(
-            self._page_animations_enabled)
-        self.stackedWidget.view.aniFinished.connect(
-            self._on_page_transition_finished)
+        self.set_page_animations_enabled(self._page_animations_enabled)
         self.init_window()
+        self._init_update_pill()
         self._init_tray()
         self._init_shortcuts()
         _report(90, "加载本地插件...", "Loading local plugins...")
@@ -100,6 +87,21 @@ class MainWindow(FluentWindow):
         # BusyOverlay 创建为子控件，但初始隐藏
         # 使用 QTimer.singleShot 确保在窗口完全构建后再创建
         self._busy_overlay = None
+
+    def _install_page_transition(self):
+        """Replace qfluentwidgets' PopUpAniStackedWidget with Win11StackedWidget."""
+        old_view = self.stackedWidget.view
+        new_view = Win11StackedWidget(self.stackedWidget)
+        self.stackedWidget.hBoxLayout.removeWidget(old_view)
+        try:
+            old_view.currentChanged.disconnect(self.stackedWidget.currentChanged)
+        except (RuntimeError, TypeError):
+            pass
+        old_view.hide()
+        old_view.deleteLater()
+        self.stackedWidget.view = new_view
+        self.stackedWidget.hBoxLayout.addWidget(new_view)
+        new_view.currentChanged.connect(self.stackedWidget.currentChanged)
 
     def addSubInterface(self, interface, icon, text,
                         position=NavigationItemPosition.TOP, *args, **kwargs):
@@ -151,6 +153,29 @@ class MainWindow(FluentWindow):
         except Exception:
             pass
 
+    def _init_update_pill(self):
+        """在标题栏右侧（最小化按钮左侧）挂载后台更新状态胶囊。"""
+        from app.services.updater import BackgroundUpdateController
+        from app.ui.update_pill import attach_title_bar_update_pill
+
+        self._update_controller = BackgroundUpdateController(self)
+        self.updateTitlePill = attach_title_bar_update_pill(self)
+        self.updateTitlePill.bind_controller(self._update_controller)
+
+    def _attach_update_controller(self, controller):
+        self._update_controller = controller
+        pill = getattr(self, "updateTitlePill", None)
+        if pill is not None:
+            pill.bind_controller(controller)
+
+    def _cancel_update_download(self):
+        ctrl = getattr(self, "_update_controller", None)
+        if ctrl is not None:
+            try:
+                ctrl.cancel()
+            except Exception:
+                pass
+
     def _ensure_overlay(self):
         """确保 overlay 已创建（首次调用时在窗口显示后创建）。"""
         if self._busy_overlay is None:
@@ -200,8 +225,6 @@ class MainWindow(FluentWindow):
         widget = self._plugin_pages.pop(pid, None)
         if widget is None:
             return
-        if self._pending_reveal_interface is widget:
-            self._pending_reveal_interface = None
         route_key = widget.objectName()
         try:
             self.navigationInterface.removeWidget(route_key)
@@ -352,6 +375,7 @@ class MainWindow(FluentWindow):
 
     def _quit_app(self):
         """从托盘退出应用。"""
+        self._cancel_update_download()
         self._stop_collab()
         self.stop_embedded_mcp()
         self.stop_mobile_companion()
@@ -426,6 +450,7 @@ class MainWindow(FluentWindow):
             self.hide()
             QTimer.singleShot(0, self._minimize_to_tray)
         else:
+            self._cancel_update_download()
             self._stop_collab()
             self.stop_embedded_mcp()
             self.stop_mobile_companion()
@@ -468,53 +493,29 @@ class MainWindow(FluentWindow):
         self.switchTo(widget)
 
     def switchTo(self, interface):
-        """Switch pages with a visible upward entrance and content reveal."""
-        current = self.stackedWidget.currentWidget()
-        pending = self._pending_reveal_interface
-        if pending is interface or (pending is None and current is interface):
+        """Switch pages with a Windows 11 Settings-style fade-out + upward entrance."""
+        if interface is None or self.stackedWidget.currentWidget() is interface:
             return
-
-        # Clicking the page that is currently exiting should reverse the
-        # transition instead of letting the other page flash into view.
-        if pending is not None and current is interface:
-            self._stop_page_transition()
-
-        self._clear_control_reveals()
-        self._pending_reveal_interface = interface
-        self._reveal_serial += 1
-        reveal_serial = self._reveal_serial
 
         if isinstance(interface, QAbstractScrollArea):
             interface.verticalScrollBar().setValue(0)
 
-        if self._page_animations_enabled:
-            # Hide the destination controls before the stacked widget can
-            # paint them. Final positions are captured after page layout.
-            self._prepare_control_reveals(interface, reveal_serial)
-        if self.stackedWidget.isAnimationEnabled():
+        if self._page_animations_enabled and self.stackedWidget.isAnimationEnabled():
             self.stackedWidget.view.setCurrentWidget(
                 interface, duration=PAGE_TRANSITION_MS)
-            delay = PAGE_EXIT_MS - 10
         else:
             self.stackedWidget.view.setCurrentWidget(interface, duration=0)
-            self._pending_reveal_interface = None
-            delay = 0
-
-        if self._page_animations_enabled:
-            QTimer.singleShot(
-                delay,
-                lambda: self._start_control_reveals(reveal_serial))
 
     def set_page_animations_enabled(self, enabled: bool):
         """Immediately enable or disable all main page transition effects."""
         enabled = bool(enabled)
         if not enabled:
             self._stop_page_transition()
-            self._reveal_serial += 1
-            self._pending_reveal_interface = None
-            self._clear_control_reveals()
         self._page_animations_enabled = enabled
         self.stackedWidget.setAnimationEnabled(enabled)
+        panel = getattr(self.navigationInterface, "panel", None)
+        if panel is not None and hasattr(panel, "setIndicatorAnimationEnabled"):
+            panel.setIndicatorAnimationEnabled(enabled)
 
     def _stop_page_transition(self):
         """Stop the transition across supported Fluent Widgets versions."""
@@ -537,194 +538,6 @@ class MainWindow(FluentWindow):
         if isinstance(next_index, int) and 0 <= next_index < view.count():
             QStackedWidget.setCurrentIndex(view, next_index)
         view.aniFinished.emit()
-
-    def _on_page_transition_finished(self):
-        if self.stackedWidget.currentWidget() is self._pending_reveal_interface:
-            self._pending_reveal_interface = None
-
-    def _prepare_control_reveals(self, interface, reveal_serial: int):
-        """Synchronously hide destination controls before the page is painted."""
-        if reveal_serial != self._reveal_serial:
-            return
-        targets = self._collect_reveal_targets(interface)
-        if not targets:
-            return
-
-        for widget in targets:
-            if widget.graphicsEffect() is not None:
-                continue
-            effect = QGraphicsOpacityEffect(widget)
-            effect.setOpacity(0.0)
-            widget.setGraphicsEffect(effect)
-
-            group = QParallelAnimationGroup(self)
-            opacity = QPropertyAnimation(effect, b"opacity", group)
-            opacity.setStartValue(0.0)
-            opacity.setEndValue(1.0)
-            opacity.setDuration(CONTROL_REVEAL_MS)
-            opacity.setEasingCurve(QEasingCurve.Type.OutCubic)
-            movement = QPropertyAnimation(widget, b"pos", group)
-            movement.setDuration(CONTROL_REVEAL_MS)
-            movement.setEasingCurve(QEasingCurve.Type.OutCubic)
-            group.addAnimation(opacity)
-            group.addAnimation(movement)
-
-            state = [widget, effect, group, movement, None, reveal_serial]
-            self._control_reveals.append(state)
-            group.finished.connect(
-                lambda state=state: self._finish_control_reveal(state))
-
-    def _start_control_reveals(self, reveal_serial: int):
-        """Animate prepared controls from their freshly laid-out positions."""
-        if reveal_serial != self._reveal_serial:
-            return
-        states = [state for state in self._control_reveals
-                  if state[5] == reveal_serial]
-        if not states:
-            return
-
-        # Capture every final position before moving any control so sibling
-        # layouts cannot influence positions captured later in this pass.
-        for state in states:
-            widget, _effect, _group, movement, _end_pos, _serial = state
-            try:
-                end_pos = widget.pos()
-                start_pos = end_pos + QPoint(0, 12)
-                state[4] = end_pos
-                movement.setStartValue(start_pos)
-                movement.setEndValue(end_pos)
-            except RuntimeError:
-                self._finish_control_reveal(state)
-
-        states = [state for state in states if state in self._control_reveals]
-        count = len(states)
-        if count > 1:
-            span = min(MAX_STAGGER_SPAN_MS, (count - 1) * 85)
-            delays = [round(index * span / (count - 1)) for index in range(count)]
-        else:
-            delays = [0] * count
-        max_delay = delays[-1] if delays else 0
-        for index, state in enumerate(states):
-            try:
-                state[0].move(state[3].startValue())
-            except RuntimeError:
-                self._finish_control_reveal(state)
-                continue
-            QTimer.singleShot(
-                delays[index],
-                lambda state=state: self._start_control_reveal(state))
-
-        # Animation callbacks can be lost when a Qt object is recreated during
-        # theme changes or rapid page switches. Always install a watchdog so
-        # every control is restored even if a finished() signal is missed.
-        QTimer.singleShot(
-            max(REVEAL_WATCHDOG_MS, max_delay + CONTROL_REVEAL_MS),
-            lambda: self._finish_control_reveals(reveal_serial))
-
-    def _finish_control_reveals(self, reveal_serial: int):
-        states = [state for state in self._control_reveals
-                  if state[5] == reveal_serial]
-        for state in states:
-            self._finish_control_reveal(state)
-
-    def _collect_reveal_targets(self, interface):
-        """Collect user-visible controls without descending into internals."""
-        atomic_types = (
-            QAbstractButton, QAbstractItemView, QAbstractSpinBox, QComboBox,
-            QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QSlider,
-            SwitchButton, QTextEdit,
-        )
-        targets = []
-        seen = set()
-
-        def add(widget):
-            if (widget in seen or not widget.isVisibleTo(interface)
-                    or widget.objectName().startswith("qt_")):
-                return
-            seen.add(widget)
-            targets.append(widget)
-
-        def walk_layout(layout):
-            for index in range(layout.count()):
-                item = layout.itemAt(index)
-                if item.layout() is not None:
-                    walk_layout(item.layout())
-                elif item.widget() is not None:
-                    walk_widget(item.widget())
-
-        def walk_widget(widget, is_root=False):
-            # QStackedWidget marks an unselected page itself as hidden. Walk
-            # that root once, while still filtering hidden child tab pages.
-            if (widget is None
-                    or (not is_root and not widget.isVisibleTo(interface))):
-                return
-            if isinstance(widget, atomic_types):
-                add(widget)
-                return
-            if isinstance(widget, QStackedWidget):
-                walk_widget(widget.currentWidget())
-                return
-            if isinstance(widget, QAbstractScrollArea):
-                content = widget.widget() if hasattr(widget, "widget") else None
-                if content is not None and content.layout() is not None:
-                    walk_layout(content.layout())
-                else:
-                    add(widget)
-                return
-            if widget.layout() is not None:
-                walk_layout(widget.layout())
-            else:
-                add(widget)
-
-        root = interface
-        if isinstance(interface, QAbstractScrollArea) and hasattr(interface, "widget"):
-            root = interface.widget() or interface
-        walk_widget(root, True)
-        return targets
-
-    def _start_control_reveal(self, state):
-        if (state not in self._control_reveals
-                or state[5] != self._reveal_serial):
-            return
-        try:
-            state[2].start()
-        except RuntimeError:
-            self._finish_control_reveal(state)
-
-    def _finish_control_reveal(self, state):
-        if state not in self._control_reveals:
-            return
-        self._control_reveals.remove(state)
-        self._restore_revealed_control(state)
-
-    def _clear_control_reveals(self):
-        states, self._control_reveals = self._control_reveals, []
-        for state in states:
-            self._restore_revealed_control(state)
-
-    @staticmethod
-    def _restore_revealed_control(state):
-        """Put a control back in place and free its one-shot animation.
-
-        The animation group is parented to the window, so it must be deleted
-        explicitly or every page switch leaks a few hundred QObjects. Stop it
-        before removing the effect: the effect is deleted with it and a
-        running animation would be left without a target.
-        """
-        widget, effect, group, _movement, end_pos, _serial = state
-        try:
-            group.stop()
-            group.deleteLater()
-        except RuntimeError:
-            pass
-        try:
-            if end_pos is not None:
-                widget.move(end_pos)
-            effect.setOpacity(1.0)
-            if widget.graphicsEffect() is effect:
-                widget.setGraphicsEffect(None)
-        except RuntimeError:
-            pass
 
     def go_dashboard(self):
         self._go_to(self.dashboard)
@@ -793,12 +606,8 @@ class MainWindow(FluentWindow):
             # first native paint can trigger qframelesswindow access violations.
             QTimer.singleShot(220, self._ensure_correct_size)
 
-            # The splash screen already provides the startup transition. Do
-            # not run a second full-page reveal while Qt is still settling the
-            # FluentWindow layout; it causes visible flashing on launch.
-            self._clear_control_reveals()
-            self._pending_reveal_interface = None
-            self._reveal_serial += 1
+            # The splash screen already provides the startup transition.
+            self._stop_page_transition()
         self._ensure_overlay()
     
     def _ensure_correct_size(self):

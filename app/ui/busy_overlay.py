@@ -8,6 +8,7 @@
     # ... 执行耗时操作（建议放到后台线程）
     overlay.hide()
 """
+import shiboken6
 from PySide6.QtCore import Qt, QEvent
 from PySide6.QtGui import QColor, QPainter, QFont
 from PySide6.QtWidgets import (QWidget, QLabel, QVBoxLayout, QHBoxLayout,
@@ -80,6 +81,8 @@ class BusyOverlay(QWidget):
 
     def _apply_theme(self):
         """根据当前主题应用对应的颜色方案。"""
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self._card):
+            return
         dark = isDarkTheme()
 
         if dark:

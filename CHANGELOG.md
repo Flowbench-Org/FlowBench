@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.2.23] - 2026-12-28
+
+### Added
+
+- **Background Update Downloads & Title Bar Pill (`app/services/updater.py`, `app/ui/update_pill.py`, `app/ui/main_window.py`)**: Added `BackgroundUpdateController` and **Download in background** actions in both the Update Available and Download Progress dialogs, paired with a theme-adaptive blue capsule (`UpdateTitlePill`) in the main window title bar showing live download progress and switching to one-click **Restart to update** when ready.
+- **GitHub Web Fallback for Rate-Limited Nodes (`app/services/updater.py`)**: When `api.github.com` fails (such as HTTP 403 unauthenticated IP rate limits on shared proxy nodes), the updater now parses GitHub's `/releases/expanded_assets/<tag>`, `SHA256SUMS*.txt`, and release tag `div.markdown-body` HTML so in-app self-updates and Markdown release notes continue to work.
+
+### Changed
+
+- **Windows 11 Settings-Style Page Transitions (`app/ui/page_transition.py`, `app/ui/main_window.py`)**: Replaced the legacy popup + per-widget staggered reveal transitions with `Win11StackedWidget`, rendering a cohesive HiDPI cross-handoff (stationary top header, smooth fade-out + upward Fluent decelerate glide) composited onto the exact elevated `StackedWidget` surface and 10 px rounded top-left corner with zero flash in Light and Dark modes, synced with the sidebar indicator animation toggle.
+- **Windows 11 Expandable Settings Cards (`app/ui/settings_view.py`, `app/ui/main_window.py`, `app/ui/icons.py`)**: Redesigned the Settings page with Fluent single-row cards and collapsible `FluentExpandCard` groups featuring synchronized height, opacity, and chevron animations without layout jitter (`_SettingsCanvas.sync_height()`), and updated the Android Companion card icon to a crisp theme-adaptive Windows 11 smartphone SVG (`PHONE_WIN11_ICON`).
+
+### Fixed
+
+- **Updater, Theme & i18n Polish (`app/services/updater.py`, `app/ui/update_pill.py`, `app/ui/settings_view.py`, `app/ui/busy_overlay.py`)**: Fixed dialog hangs when background downloads finish before `exec()`, prevented Esc/Cancel during modal fade-out from cancelling background downloads, guarded double-click install and theme-change signals on deleted widgets, upgraded GFM HTML release notes parsing (tables, loose lists, task lists, strikethrough), improved Light/Dark contrast and English layout sizing, and added automated regression coverage in `tests/test_background_updater.py`, `tests/test_ui_modes.py`, and `tests/test_ui_polish.py`.
+
 ## [1.2.22] - 2026-12-26
 
 ### Added

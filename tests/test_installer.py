@@ -1129,9 +1129,9 @@ class UpdaterTests(unittest.TestCase):
         result = updater.fetch_latest_release(http)
         self.assertEqual(result["tag"], "v99.0.1")
         self.assertTrue(result["newer"])
-        self.assertIsNone(result["asset"])              # no installer details: browser update
+        self.assertIsNone(result["asset"])              # web asset lookup also failed: browser update
         self.assertFalse(updater.can_self_update(result))
-        self.assertEqual(http.calls[-1], ("head", updater.LATEST_URL, True))
+        self.assertIn(("head", updater.LATEST_URL, True), http.calls)
 
     def test_release_page_must_be_a_github_release_tag(self):
         import requests

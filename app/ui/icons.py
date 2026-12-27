@@ -1,4 +1,4 @@
-"""自定义主题适配 Fluent SVG 图标（协同测试多屏图标、服务器机架图标、监控面板脉搏图标）。"""
+"""自定义主题适配 Fluent SVG 图标（协同测试多屏图标、服务器机架图标、监控面板脉搏图标、Win11 手机图标）。"""
 import hashlib
 import os
 import tempfile
@@ -85,5 +85,15 @@ MONITOR_ICON = SvgFluentIcon(
     '<path d="M 3.9 6.3 H 5.5 L 6.7 4.0 L 8.2 8.7 L 9.6 6.2 H 12.1"/>'
     '<path d="M 4.9 14.9 L 8.0 11.8 L 11.1 14.9"/>'
     '<line x1="3.0" y1="14.9" x2="13.0" y2="14.9"/>'
+    '</svg>'
+)
+
+# 安卓伴侣应用：Windows 11 风格智能手机图标（来自 phone-win11.svg，紧裁剪 viewBox 以与其他 16px 图标等高）
+PHONE_WIN11_ICON = SvgFluentIcon(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="1.75 1.75 16.5 16.5"'
+    ' fill="none" stroke="{color}" stroke-width="1.15">'
+    '<rect x="5.5" y="2.5" width="9" height="15" rx="2"/>'
+    '<circle cx="10" cy="4.5" r=".75" fill="{color}" stroke="none"/>'
+    '<path d="M8.5 15.5h3" stroke-linecap="round"/>'
     '</svg>'
 )
