@@ -5,7 +5,7 @@
 ### Added
 
 - **Background Update Downloads & Title Bar Pill (`app/services/updater.py`, `app/ui/update_pill.py`, `app/ui/main_window.py`)**: Added `BackgroundUpdateController` and **Download in background** actions in both the Update Available and Download Progress dialogs, paired with a theme-adaptive blue capsule (`UpdateTitlePill`) in the main window title bar showing live download progress and switching to one-click **Restart to update** when ready.
-- **GitHub Web Fallback for Rate-Limited Nodes (`app/services/updater.py`)**: When `api.github.com` fails (such as HTTP 403 unauthenticated IP rate limits on shared proxy nodes), the updater now parses GitHub's `/releases/expanded_assets/<tag>`, `SHA256SUMS*.txt`, and release tag `div.markdown-body` HTML so in-app self-updates and Markdown release notes continue to work.
+- **GitHub & Gitee Web Fallback for Rate-Limited Nodes (`app/services/updater.py`, `app/services/mirror.py`)**: When `api.github.com` or `gitee.com/api/v5` fails (such as HTTP 403 unauthenticated IP rate limits on shared proxy nodes), the updater now falls back to GitHub's `/releases/expanded_assets/<tag>` + tag HTML or Gitee's `/releases/latest` web JSON + `SHA256SUMS*.txt` so in-app self-updates and Markdown release notes continue to work, and accurately classifies Gitee 403 rate-limit responses.
 
 ### Changed
 

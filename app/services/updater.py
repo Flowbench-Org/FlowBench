@@ -22,6 +22,7 @@ from PySide6.QtGui import QDesktopServices
 
 from app.services.mirror import (
     GITEE_LATEST_RELEASE_API,
+    GITEE_LATEST_RELEASE_URL,
     GITEE_RELEASES_URL,
     GITEE_REPO,
     use_china_mirror,
@@ -674,6 +675,117 @@ def fetch_release_details_from_web(tag: str, page_url: str, http=requests):
     return asset, notes
 
 
+def _is_trusted_gitee_download_url(url: str) -> bool:
+    parsed = urlparse(str(url or ""))
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "gitee.com"
+        and parsed.path.lower().startswith(f"/{GITEE_REPO.lower()}/")
+    )
+
+
+def _fetch_gitee_latest_release_web(http=requests) -> dict:
+    """Fallback to Gitee's web ``/releases/latest`` endpoint when ``/api/v5`` is rate-limited.
+
+    Gitee's unauthenticated REST API aggressively returns ``403 Forbidden (Rate Limit Exceeded)``
+    on shared/NAT IPs, whereas ``https://gitee.com/<repo>/releases/latest`` with
+    ``Accept: application/json`` returns structured release metadata (tag, Markdown
+    description, and ``attach_files`` download URLs) without API rate limits.
+    """
+    headers = {"User-Agent": "FlowBench", "Accept": "application/json"}
+    r = http.get(GITEE_LATEST_RELEASE_URL, timeout=8, headers=headers)
+    if getattr(r, "status_code", None) == 404:
+        raise NoPublishedReleaseError("Gitee mirror has no published release (404)")
+    r.raise_for_status()
+
+    tag = ""
+    html_url = ""
+    notes = ""
+    asset = None
+    sha256sums_url = ""
+
+    final_url = str(getattr(r, "url", "") or "")
+    final_parsed = urlparse(final_url)
+    final_match = (
+        _TAG_PAGE_RE.match(final_parsed.path)
+        if final_parsed.scheme == "https" and final_parsed.hostname == "gitee.com"
+        else None
+    )
+
+    data = None
+    try:
+        parsed_json = r.json()
+        if isinstance(parsed_json, dict):
+            data = parsed_json
+    except Exception:
+        data = None
+
+    if data is not None:
+        outer = data.get("release") if isinstance(data.get("release"), dict) else data
+        tag_obj = outer.get("tag") if isinstance(outer.get("tag"), dict) else {}
+        rel_obj = outer.get("release") if isinstance(outer.get("release"), dict) else outer
+        tag = str(tag_obj.get("name") or rel_obj.get("tag_name") or "").strip()
+        rel_path = str(rel_obj.get("path") or "").strip()
+        if rel_path.startswith("/"):
+            html_url = f"https://gitee.com{rel_path}"
+        notes = str(rel_obj.get("description") or rel_obj.get("body") or "").strip()
+
+        norm_assets = []
+        for item in rel_obj.get("attach_files") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            dl = str(item.get("cli_download_url") or "").strip()
+            if not dl:
+                raw_dl = str(item.get("download_url") or "").strip()
+                if raw_dl.startswith("/"):
+                    dl = f"https://gitee.com{raw_dl}"
+                else:
+                    dl = raw_dl
+            if not name or not dl:
+                continue
+            if _SHA256SUM_NAME_RE.match(name) and _is_trusted_gitee_download_url(dl) and not sha256sums_url:
+                sha256sums_url = dl
+            norm_assets.append({
+                "name": name,
+                "browser_download_url": dl,
+                "size": item.get("size") or 0,
+            })
+        if tag and norm_assets:
+            asset = pick_setup_asset({"tag_name": tag, "assets": norm_assets}, allow_gitee=True)
+
+    if not tag and final_match:
+        tag = unquote(final_match.group(1)).strip()
+    if not tag:
+        raise NoPublishedReleaseError("Gitee mirror returned no published release")
+
+    if not html_url:
+        html_url = final_url if final_match else f"{GITEE_RELEASES_URL}/tag/{tag}"
+
+    newer = is_newer(tag)
+    if asset and not asset.get("sha256") and sha256sums_url and newer:
+        try:
+            sr = http.get(sha256sums_url, timeout=6, headers={"User-Agent": "FlowBench"})
+            sr.raise_for_status()
+            stext = getattr(sr, "text", None)
+            if isinstance(stext, str):
+                digest = parse_sha256sums_text(stext, asset["name"])
+                if digest:
+                    asset["sha256"] = digest
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "tag": tag,
+        "url": html_url,
+        "newer": newer,
+        "asset": asset,
+        "notes": notes,
+        "mirror": True,
+    }
+
+
 def _fetch_gitee_latest_release(http=requests) -> dict:
     """Check Gitee mirror for the newest published release (does not fall back to Git tags)."""
     headers = {"User-Agent": "FlowBench", "Accept": "application/json"}
@@ -682,27 +794,41 @@ def _fetch_gitee_latest_release(http=requests) -> dict:
         if getattr(r, "status_code", None) == 404:
             raise NoPublishedReleaseError("Gitee mirror has no published release (404)")
         r.raise_for_status()
-    except requests.HTTPError as exc:
-        resp = exc.response
-        if resp is not None and resp.status_code == 404:
-            raise NoPublishedReleaseError("Gitee mirror has no published release (404)") from exc
+        d = r.json()
+        if not isinstance(d, dict) or not str(d.get("tag_name") or "").strip():
+            raise NoPublishedReleaseError("Gitee mirror returned no published release")
+        tag = str(d.get("tag_name", "")).strip()
+        html_url = str(d.get("html_url") or "").strip()
+        if not html_url:
+            html_url = f"{GITEE_RELEASES_URL}/tag/{tag}"
+        return {
+            "ok": True,
+            "tag": tag,
+            "url": html_url,
+            "newer": is_newer(tag),
+            "asset": pick_setup_asset(d, allow_gitee=True),
+            "notes": str(d.get("body") or "").strip(),
+            "mirror": True,
+        }
+    except NoPublishedReleaseError:
         raise
-    d = r.json()
-    if not isinstance(d, dict) or not str(d.get("tag_name") or "").strip():
-        raise NoPublishedReleaseError("Gitee mirror returned no published release")
-    tag = str(d.get("tag_name", "")).strip()
-    html_url = str(d.get("html_url") or "").strip()
-    if not html_url:
-        html_url = f"{GITEE_RELEASES_URL}/tag/{tag}"
-    return {
-        "ok": True,
-        "tag": tag,
-        "url": html_url,
-        "newer": is_newer(tag),
-        "asset": pick_setup_asset(d, allow_gitee=True),
-        "notes": str(d.get("body") or "").strip(),
-        "mirror": True,
-    }
+    except requests.HTTPError as api_error:
+        resp = api_error.response
+        if resp is not None and resp.status_code == 404:
+            raise NoPublishedReleaseError("Gitee mirror has no published release (404)") from api_error
+        try:
+            return _fetch_gitee_latest_release_web(http)
+        except NoPublishedReleaseError:
+            raise
+        except Exception:
+            raise api_error
+    except Exception as api_error:
+        try:
+            return _fetch_gitee_latest_release_web(http)
+        except NoPublishedReleaseError:
+            raise
+        except Exception:
+            raise api_error
 
 
 def fetch_latest_release(http=requests, *, mirror: bool = None) -> dict:
@@ -763,7 +889,14 @@ def check_error_kind(exc: BaseException) -> str:
         resp = exc.response
         if resp is not None and resp.status_code in (403, 429):
             remaining = str(resp.headers.get("X-RateLimit-Remaining", ""))
-            if remaining == "0" or "rate limit" in str(exc).lower():
+            body = ""
+            try:
+                raw_text = getattr(resp, "text", "")
+                if isinstance(raw_text, str):
+                    body = raw_text[:512].lower()
+            except Exception:
+                body = ""
+            if remaining == "0" or "rate limit" in str(exc).lower() or "rate limit" in body:
                 return "rate_limit"
         return "other"
     if isinstance(exc, requests.RequestException):

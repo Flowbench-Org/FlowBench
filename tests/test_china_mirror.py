@@ -301,6 +301,57 @@ class ChinaMirrorTests(unittest.TestCase):
         })
         self.assertEqual(entry["publisher"], "Carlown")
 
+    def test_updater_gitee_web_fallback_on_api_403_and_rate_limit_classification(self):
+        import requests
+
+        settings._data["china_mirror"] = True
+        rate_resp = requests.Response()
+        rate_resp.status_code = 403
+        rate_resp._content = b"403 Forbidden (Rate Limit Exceeded)"
+        rate_err = requests.HTTPError("403 Client Error: Forbidden for url: ...", response=rate_resp)
+        # Even without X-RateLimit-Remaining header, Gitee's 403 body must classify as rate_limit.
+        self.assertEqual(updater.check_error_kind(rate_err), "rate_limit")
+
+        # When /api/v5 returns 403, fall back to Gitee's web /releases/latest JSON + SHA256SUMS.
+        digest = "a" * 64
+        web_payload = {
+            "release": {
+                "tag": {"name": "v99.3.0"},
+                "release": {
+                    "title": "FlowBench 99.3.0",
+                    "path": "/flowbench-org/flowbench/releases/tag/v99.3.0",
+                    "description": "## 更新内容\n- Gitee web fallback",
+                    "attach_files": [
+                        {
+                            "name": "SHA256SUMS-99.3.0.txt",
+                            "cli_download_url": "https://gitee.com/flowbench-org/flowbench/releases/download/v99.3.0/SHA256SUMS-99.3.0.txt",
+                        },
+                        {
+                            "name": "FlowBench-Setup-99.3.0.exe",
+                            "cli_download_url": "https://gitee.com/flowbench-org/flowbench/releases/download/v99.3.0/FlowBench-Setup-99.3.0.exe",
+                        },
+                    ],
+                },
+            }
+        }
+        http = _FakeHttp([
+            (mirror.GITEE_LATEST_RELEASE_API, rate_err),
+            (mirror.GITEE_LATEST_RELEASE_URL, web_payload),
+            (
+                "https://gitee.com/flowbench-org/flowbench/releases/download/v99.3.0/SHA256SUMS-99.3.0.txt",
+                f"{digest}  FlowBench-Setup-99.3.0.exe\n",
+            ),
+        ])
+        res = updater.fetch_latest_release(http)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["mirror"])
+        self.assertTrue(res["newer"])
+        self.assertEqual(res["tag"], "v99.3.0")
+        self.assertEqual(res["url"], "https://gitee.com/flowbench-org/flowbench/releases/tag/v99.3.0")
+        self.assertEqual(res["asset"]["name"], "FlowBench-Setup-99.3.0.exe")
+        self.assertEqual(res["asset"]["sha256"], digest)
+        self.assertIn("Gitee web fallback", res["notes"])
+
 
 if __name__ == "__main__":
     unittest.main()
