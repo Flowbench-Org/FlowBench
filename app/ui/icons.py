@@ -88,9 +88,9 @@ MONITOR_ICON = SvgFluentIcon(
     '</svg>'
 )
 
-# 安卓伴侣应用：Windows 11 风格智能手机图标（来自 phone-win11.svg，紧裁剪 viewBox 以与其他 16px 图标等高）
+# 安卓伴侣应用：Windows 11 风格智能手机图标（来自 phone-win11.svg，适配 20px 卡片图标）
 PHONE_WIN11_ICON = SvgFluentIcon(
-    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="1.75 1.75 16.5 16.5"'
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="1.75 1.75 16.5 16.5"'
     ' fill="none" stroke="{color}" stroke-width="1.15">'
     '<rect x="5.5" y="2.5" width="9" height="15" rx="2"/>'
     '<circle cx="10" cy="4.5" r=".75" fill="{color}" stroke="none"/>'

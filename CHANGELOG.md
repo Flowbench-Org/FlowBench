@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.24] - 2026-12-28
+
+### Changed
+
+- **Title Bar Brand Logo & Settings Icon Alignment (`app/ui/main_window.py`, `app/ui/icons.py`, `app/ui/settings_view.py`)**: Added the theme-adaptive alpha-cropped FlowBench brand logo beside the window title bar text and enlarged/aligned the Android Companion card smartphone icon (`20px`) with surrounding Fluent settings cards.
+
 ## [1.2.23] - 2026-12-28
 
 ### Added

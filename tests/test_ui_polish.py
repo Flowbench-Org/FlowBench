@@ -385,6 +385,66 @@ class UiPolishTests(unittest.TestCase):
         setTheme(Theme.LIGHT)
         self.settle()
 
+    def test_title_bar_logo_follows_theme_dpi_and_fallback(self):
+        from app.ui import main_window
+
+        window = self.make_window()
+        tb = window.titleBar
+        icon_label = tb.iconLabel
+        title_label = tb.titleLabel
+
+        # Light theme loads app_logo.png cleanly to the left of "FlowBench".
+        self.assertTrue(os.path.basename(window._title_logo_path) == "app_logo.png")
+        light_pm = icon_label.pixmap()
+        self.assertFalse(light_pm.isNull())
+        self.assertFalse(window.windowIcon().isNull())
+        self.assertTrue(icon_label.testAttribute(Qt.WA_TransparentForMouseEvents))
+        self.assertTrue(tb.canDrag(icon_label.geometry().center()))
+        light_icon_geom = icon_label.geometry()
+        light_title_geom = title_label.geometry()
+        self.assertLess(light_icon_geom.right(), light_title_geom.left())
+
+        # Switching to Dark theme swaps to app_logo_dark.png without shifting layout.
+        setTheme(Theme.DARK)
+        self.settle()
+        self.assertTrue(os.path.basename(window._title_logo_path) == "app_logo_dark.png")
+        dark_pm = icon_label.pixmap()
+        self.assertFalse(dark_pm.isNull())
+        self.assertNotEqual(light_pm.toImage(), dark_pm.toImage())
+        self.assertEqual(icon_label.geometry(), light_icon_geom)
+        self.assertEqual(title_label.geometry().left(), light_title_geom.left())
+
+        # Switching back to Light restores app_logo.png.
+        setTheme(Theme.LIGHT)
+        self.settle()
+        self.assertTrue(os.path.basename(window._title_logo_path) == "app_logo.png")
+
+        # HiDPI rendering scales physical pixels while preserving logical size.
+        pm_1x, size_1x, _ = main_window._load_title_bar_logo_pixmap(dark=True, dpr=1.0)
+        pm_2x, size_2x, _ = main_window._load_title_bar_logo_pixmap(dark=True, dpr=2.0)
+        self.assertEqual(size_1x, size_2x)
+        self.assertAlmostEqual(pm_2x.devicePixelRatio(), 2.0, places=2)
+        self.assertGreater(pm_2x.height(), pm_1x.height())
+
+        # Missing PNGs fall back gracefully to app.ico.
+        real_isfile = os.path.isfile
+        with patch("app.ui.main_window.os.path.isfile",
+                   side_effect=lambda p: False if str(p).endswith(".png") else real_isfile(p)):
+            fallback_pm, _, fallback_path = main_window._load_title_bar_logo_pixmap(dark=True, dpr=1.0)
+            self.assertTrue(fallback_path.endswith("app.ico"))
+            self.assertFalse(fallback_pm.isNull())
+
+        # Deleting MainWindow and switching theme afterwards must not crash.
+        window.tray_icon.hide()
+        window.close()
+        window.deleteLater()
+        self.window = None
+        self.settle()
+        setTheme(Theme.DARK)
+        self.settle()
+        setTheme(Theme.LIGHT)
+        self.settle()
+
     def test_agent_connection_fields_share_a_column(self):
         window = self.make_window()
         window.resize(1080, 700)

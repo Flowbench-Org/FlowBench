@@ -327,6 +327,8 @@ class UiModeTests(unittest.TestCase):
             ("en-US", "Android Companion App Download"),
         ):
             with self.subTest(language=language), self.window_for(language, Theme.LIGHT) as window:
+                window.switchTo(window.settingsView)
+                self.settle()
                 view = window.settingsView
                 root_layout = view.view.layout()
                 android_idx = root_layout.indexOf(view.androidAppCard)
@@ -337,6 +339,18 @@ class UiModeTests(unittest.TestCase):
                 texts = ui_texts(view.androidAppCard)
                 self.assertIn(expected_title, texts)
                 self.assertTrue(any(ANDROID_APP_URL in text for text in texts))
+                self.assertEqual((view.androidLeadIcon.width(), view.androidLeadIcon.height()), (20, 20))
+                # Enlarged phone icon stays vertically centered on the same axis and keeps text column aligned.
+                author_icon = view.authorCard.layout().itemAt(0).widget()
+                self.assertAlmostEqual(
+                    view.androidLeadIcon.geometry().center().x(),
+                    author_icon.geometry().center().x(),
+                    delta=1,
+                )
+                self.assertEqual(
+                    view.androidRepoLabel.geometry().left(),
+                    view.authorCard.layout().itemAt(1).geometry().left(),
+                )
 
                 with patch("app.ui.settings_view.QDesktopServices.openUrl") as open_url:
                     view.androidAppCard.clicked.emit()

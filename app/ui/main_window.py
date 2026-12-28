@@ -3,11 +3,12 @@ import os
 import sys
 import threading
 
-from PySide6.QtCore import QAbstractAnimation, QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QKeySequence, QShortcut
+import shiboken6
+from PySide6.QtCore import QAbstractAnimation, QEvent, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import QAbstractScrollArea, QStackedWidget, QSystemTrayIcon
 from qfluentwidgets import FluentIcon as FIF
-from qfluentwidgets import Action, FluentWindow, NavigationItemPosition, RoundMenu
+from qfluentwidgets import Action, FluentWindow, NavigationItemPosition, RoundMenu, isDarkTheme, qconfig
 
 from app.services.settings import settings
 from app.ui.agent_view import AgentView
@@ -32,12 +33,116 @@ PLUGIN_ICON = getattr(FIF, "APPLICATION", FIF.DEVELOPER_TOOLS)
 MOBILE_ICON = FIF.CONNECT
 PAGE_TRANSITION_MS = TOTAL_DURATION_MS
 
+TITLE_BAR_LOGO_HEIGHT = 18
+TITLE_BAR_LOGO_LEFT_SPACING = 6
+TITLE_BAR_LOGO_TITLE_SPACING = 5
+_TITLE_LOGO_IMAGE_CACHE = {}
+
+
+def _resource_path(rel: str) -> str:
+    """获取源码运行或 PyInstaller 打包后的根目录资源路径。"""
+    if getattr(sys, "_MEIPASS", None):
+        return os.path.join(sys._MEIPASS, rel)
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        rel,
+    )
+
 
 def _get_icon_path():
     """获取应用图标路径。"""
-    if getattr(sys, "_MEIPASS", None):
-        return os.path.join(sys._MEIPASS, "app.ico")
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "app.ico")
+    return _resource_path("app.ico")
+
+
+def _get_logo_path(dark: bool) -> str:
+    """返回当前主题对应的品牌 Logo 路径，缺失时自动回退。"""
+    primary = "app_logo_dark.png" if dark else "app_logo.png"
+    fallback = "app_logo.png" if dark else "app_logo_dark.png"
+    for name in (primary, fallback):
+        path = _resource_path(name)
+        if os.path.isfile(path):
+            return path
+    return _get_icon_path()
+
+
+def _alpha_crop_image(image: QImage) -> QImage:
+    """裁掉品牌 PNG 四周的透明留白，保留完整抗锯齿边缘。"""
+    if image.isNull() or not image.hasAlphaChannel():
+        return image
+    alpha = image.convertToFormat(QImage.Format_Alpha8)
+    data = bytes(alpha.constBits())
+    stride, width = alpha.bytesPerLine(), alpha.width()
+    table = bytes(1 if value > 16 else 0 for value in range(256))
+    top = bottom = None
+    left, right = width, -1
+    for y in range(alpha.height()):
+        row = data[y * stride:y * stride + width].translate(table)
+        first = row.find(1)
+        if first < 0:
+            continue
+        top = y if top is None else top
+        bottom = y
+        left = min(left, first)
+        right = max(right, row.rfind(1))
+    if top is None:
+        return image
+    return image.copy(QRect(left, top, right - left + 1, bottom - top + 1))
+
+
+def _load_cropped_logo_image(path: str) -> QImage:
+    """按文件修改时间缓存裁边后的品牌 Logo QImage（避免模块级持有 QPixmap）。"""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return QImage()
+    cached = _TITLE_LOGO_IMAGE_CACHE.get(path)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    image = QImage(path)
+    if image.isNull():
+        return image
+    cropped = _alpha_crop_image(image)
+    _TITLE_LOGO_IMAGE_CACHE[path] = (mtime, cropped)
+    return cropped
+
+
+def _load_title_bar_logo_pixmap(
+    dark: bool,
+    height: int = TITLE_BAR_LOGO_HEIGHT,
+    dpr: float = 1.0,
+):
+    """按主题与屏幕 DPI 渲染高清标题栏 Logo，返回 ``(QPixmap, logical_QSize, path)``。"""
+    path = _get_logo_path(dark)
+    dpr_key = max(1.0, round(float(dpr or 1.0), 2))
+    if not path or not os.path.isfile(path):
+        return QPixmap(), QSize(height, height), ""
+
+    if path.lower().endswith(".ico"):
+        icon = QIcon(path)
+        if icon.isNull():
+            return QPixmap(), QSize(height, height), path
+        try:
+            pm = icon.pixmap(QSize(height, height), dpr_key)
+        except TypeError:
+            phys = max(1, round(height * dpr_key))
+            pm = icon.pixmap(phys, phys)
+            if not pm.isNull():
+                pm.setDevicePixelRatio(dpr_key)
+        return pm, QSize(height, height), path
+
+    cropped = _load_cropped_logo_image(path)
+    if cropped.isNull() or cropped.height() <= 0:
+        return QPixmap(), QSize(height, height), path
+
+    logical_w = max(1, round(height * cropped.width() / cropped.height()))
+    phys_w = max(1, round(logical_w * dpr_key))
+    phys_h = max(1, round(height * dpr_key))
+    scaled = cropped.scaled(
+        phys_w, phys_h, Qt.KeepAspectRatio, Qt.SmoothTransformation
+    )
+    pm = QPixmap.fromImage(scaled)
+    pm.setDevicePixelRatio(dpr_key)
+    return pm, QSize(logical_w, height), path
 
 
 class MainWindow(FluentWindow):
@@ -152,6 +257,85 @@ class MainWindow(FluentWindow):
             self.setMicaEffectEnabled(False)
         except Exception:
             pass
+        self._init_title_bar_logo()
+
+    def _init_title_bar_logo(self):
+        """在标题栏应用名称左侧显示随深浅主题切换的品牌 Logo。"""
+        title_bar = getattr(self, "titleBar", None)
+        icon_label = getattr(title_bar, "iconLabel", None) if title_bar is not None else None
+
+        # Detach stock FluentTitleBar.setIcon before assigning the native .ico
+        # taskbar icon so the title bar always keeps our alpha-cropped,
+        # theme-aware, HiDPI brand logo.
+        if title_bar is not None and hasattr(title_bar, "setIcon"):
+            try:
+                self.windowIconChanged.disconnect(title_bar.setIcon)
+            except (RuntimeError, TypeError):
+                pass
+
+        icon_path = _get_icon_path()
+        if os.path.isfile(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
+
+        if title_bar is None or icon_label is None:
+            return
+
+        icon_label.setAlignment(Qt.AlignCenter)
+        icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+        if not getattr(self, "_title_logo_layout_ready", False):
+            hbox = getattr(title_bar, "hBoxLayout", None)
+            if hbox is not None:
+                idx = hbox.indexOf(icon_label)
+                if idx >= 0:
+                    hbox.insertSpacing(idx, TITLE_BAR_LOGO_LEFT_SPACING)
+                    hbox.insertSpacing(idx + 2, TITLE_BAR_LOGO_TITLE_SPACING)
+            self._title_logo_layout_ready = True
+
+        self._title_logo_dark = None
+        self._title_logo_dpr = None
+        self._title_logo_path = ""
+        self._update_title_bar_logo(force=True)
+
+        if not getattr(self, "_title_logo_theme_connected", False):
+            qconfig.themeChanged.connect(self._on_title_logo_theme_changed)
+            self._title_logo_theme_connected = True
+
+    def _on_title_logo_theme_changed(self, *_args):
+        self._update_title_bar_logo()
+
+    def _update_title_bar_logo(self, *, force: bool = False):
+        """按当前深浅主题与屏幕 DPI 刷新标题栏品牌 Logo。"""
+        if not shiboken6.isValid(self):
+            return
+        title_bar = getattr(self, "titleBar", None)
+        icon_label = getattr(title_bar, "iconLabel", None) if title_bar is not None else None
+        if title_bar is None or icon_label is None or not shiboken6.isValid(icon_label):
+            return
+
+        dark = bool(isDarkTheme())
+        dpr = max(
+            1.0,
+            round(float(icon_label.devicePixelRatioF() or self.devicePixelRatioF() or 1.0), 2),
+        )
+        if (
+            not force
+            and dark == getattr(self, "_title_logo_dark", None)
+            and dpr == getattr(self, "_title_logo_dpr", None)
+        ):
+            return
+
+        pixmap, logical_size, path = _load_title_bar_logo_pixmap(
+            dark=dark, height=TITLE_BAR_LOGO_HEIGHT, dpr=dpr
+        )
+        if pixmap.isNull():
+            return
+
+        self._title_logo_dark = dark
+        self._title_logo_dpr = dpr
+        self._title_logo_path = path
+        icon_label.setFixedSize(logical_size)
+        icon_label.setPixmap(pixmap)
 
     def _init_update_pill(self):
         """在标题栏右侧（最小化按钮左侧）挂载后台更新状态胶囊。"""
@@ -591,9 +775,16 @@ class MainWindow(FluentWindow):
             panel.updateGeometry()
             panel.update()
 
+    def changeEvent(self, event):
+        """屏幕 DPI 变化时刷新标题栏高清品牌 Logo。"""
+        super().changeEvent(event)
+        if event is not None and event.type() == QEvent.Type.DevicePixelRatioChange:
+            self._update_title_bar_logo()
+
     def showEvent(self, event):
         """窗口首次显示时播放当前页面动画并确保尺寸正确。"""
         super().showEvent(event)
+        self._update_title_bar_logo()
         if getattr(self, "_silent_autostart", False):
             self._silent_autostart = False
             from PySide6.QtWidgets import QApplication
