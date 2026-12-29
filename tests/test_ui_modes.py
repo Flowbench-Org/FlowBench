@@ -288,6 +288,8 @@ class UiModeTests(unittest.TestCase):
         with self.window_for("zh-CN", Theme.LIGHT) as window:
             window.switchTo(window.settingsView)
             self.settle()
+            self.assertEqual(os.path.basename(window._app_icon_path), "app.ico")
+            light_tray_img = window.tray_icon.icon().pixmap(16, 16).toImage()
 
             # Dark mode toggle shows BusyOverlay immediately, then applies theme and hides.
             window.settingsView.darkSwitch.setChecked(True)
@@ -302,6 +304,8 @@ class UiModeTests(unittest.TestCase):
                     break
             self.assertFalse(window._busy_overlay.isVisible())
             self.assertTrue(isDarkTheme())
+            self.assertEqual(os.path.basename(window._app_icon_path), "app_logo_dark.png")
+            self.assertNotEqual(window.tray_icon.icon().pixmap(16, 16).toImage(), light_tray_img)
             self.assertFalse(any(w.property("dirty-qss") for w, _ in list(styleSheetManager.items())))
 
             # Theme color switch shows BusyOverlay immediately, then applies color and hides.

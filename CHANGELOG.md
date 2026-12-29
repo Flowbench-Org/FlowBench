@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.25] - 2026-12-29
+
+### Added
+
+- **Korean Language Pack (`marketplace/korean.py`, `marketplace/plugins-index.json`)**: Added the standalone Korean language pack (`v1.0.0`, 1,061 UI/dialog/dynamic message translations covering all FlowBench strings, light/dark theme compatible, with embedded 240×240 South Korea flag icon and full regression coverage in `tests/test_korean_plugin.py`).
+
+### Changed
+
+- **Theme-Adaptive Taskbar & System Tray Icons (`app/ui/main_window.py`, `app/ui/taskbar_icon.py`)**: Switched the Windows taskbar icon, application icon, and system tray icon to follow FlowBench's light/dark theme (keeping the original `app.ico` in light mode and switching to a multi-resolution `.ico` rendered from `app_logo_dark.png` in dark mode), using per-window `SHGetPropertyStoreForWindow` AppUserModel properties and `ITaskbarList` tab refreshes so live taskbar icons update immediately while preserving process AUMID toast notifications.
+
 ## [1.2.24] - 2026-12-28
 
 ### Changed

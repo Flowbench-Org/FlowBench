@@ -445,6 +445,184 @@ class UiPolishTests(unittest.TestCase):
         setTheme(Theme.LIGHT)
         self.settle()
 
+    def test_taskbar_and_tray_icons_follow_theme_and_fallback(self):
+        from PySide6.QtGui import QColor, QIcon
+        from app.ui import main_window
+
+        window = self.make_window()
+
+        # Light theme keeps the original app.ico for taskbar, app, and tray icons.
+        self.assertEqual(os.path.basename(window._app_icon_path), "app.ico")
+        light_win_32 = window.windowIcon().pixmap(32, 32).toImage()
+        light_app_32 = self.app.windowIcon().pixmap(32, 32).toImage()
+        light_tray_16 = window.tray_icon.icon().pixmap(16, 16).toImage()
+        self.assertFalse(light_win_32.isNull())
+        self.assertEqual(light_win_32, light_app_32)
+        self.assertFalse(light_tray_16.isNull())
+        self.assertEqual(light_win_32, QIcon(main_window._get_icon_path()).pixmap(32, 32).toImage())
+        title_geom_before = window.titleBar.iconLabel.geometry()
+
+        # Switching to Dark theme updates taskbar, app, and tray icons to app_logo_dark.png.
+        setTheme(Theme.DARK)
+        self.settle()
+        self.assertEqual(os.path.basename(window._app_icon_path), "app_logo_dark.png")
+        dark_win_icon = window.windowIcon()
+        dark_tray_icon = window.tray_icon.icon()
+        dark_sizes = {(s.width(), s.height()) for s in dark_win_icon.availableSizes()}
+        for expected in (16, 20, 24, 32, 48, 64, 128, 256):
+            self.assertIn((expected, expected), dark_sizes)
+        dark_win_32 = dark_win_icon.pixmap(32, 32).toImage()
+        dark_app_32 = self.app.windowIcon().pixmap(32, 32).toImage()
+        dark_tray_16 = dark_tray_icon.pixmap(16, 16).toImage()
+        self.assertEqual(dark_win_32, dark_app_32)
+        self.assertNotEqual(dark_win_32, light_win_32)
+        self.assertNotEqual(dark_tray_16, light_tray_16)
+        self.assertEqual(window.titleBar.iconLabel.geometry(), title_geom_before)
+
+        # Switching back to Light restores the original app.ico everywhere.
+        setTheme(Theme.LIGHT)
+        self.settle()
+        self.assertEqual(os.path.basename(window._app_icon_path), "app.ico")
+        self.assertEqual(window.windowIcon().pixmap(32, 32).toImage(), light_win_32)
+        self.assertEqual(self.app.windowIcon().pixmap(32, 32).toImage(), light_win_32)
+        self.assertEqual(window.tray_icon.icon().pixmap(16, 16).toImage(), light_tray_16)
+
+        # Launching directly in Dark theme sets dark taskbar and tray icons immediately.
+        window.tray_icon.hide()
+        window.close()
+        window.deleteLater()
+        self.window = None
+        self.settle()
+
+        setTheme(Theme.DARK)
+        self.settle()
+        dark_window = self.make_window()
+        self.assertEqual(os.path.basename(dark_window._app_icon_path), "app_logo_dark.png")
+        self.assertEqual(dark_window.windowIcon().pixmap(32, 32).toImage(), dark_win_32)
+        self.assertEqual(dark_window.tray_icon.icon().pixmap(16, 16).toImage(), dark_tray_16)
+
+        # Missing assets fall back cleanly without returning a null icon.
+        real_isfile = os.path.isfile
+        with patch("app.ui.main_window.os.path.isfile",
+                   side_effect=lambda p: False if os.path.basename(str(p)) == "app_logo_dark.png" else real_isfile(p)):
+            fb_dark_icon, fb_dark_path = main_window._load_app_icon(dark=True)
+            self.assertEqual(os.path.basename(fb_dark_path), "app.ico")
+            self.assertFalse(fb_dark_icon.isNull())
+
+        with patch("app.ui.main_window.os.path.isfile",
+                   side_effect=lambda p: False if os.path.basename(str(p)) == "app.ico" else real_isfile(p)):
+            fb_light_icon, fb_light_path = main_window._load_app_icon(dark=False)
+            self.assertEqual(os.path.basename(fb_light_path), "app_logo.png")
+            self.assertFalse(fb_light_icon.isNull())
+
+        # Non-square PNGs are centered into strictly square icon frames.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wide_path = os.path.join(tmpdir, "wide_logo.png")
+            wide_img = QImage(120, 60, QImage.Format_ARGB32)
+            wide_img.fill(QColor(0, 120, 212, 255))
+            self.assertTrue(wide_img.save(wide_path))
+            frames = main_window._render_app_icon_images(wide_path, sizes=(16, 32))
+            self.assertEqual([(f.width(), f.height()) for f in frames], [(16, 16), (32, 32)])
+            self.assertEqual(frames[1].pixelColor(16, 0).alpha(), 0)
+            self.assertGreater(frames[1].pixelColor(16, 16).alpha(), 200)
+
+        # Deleting MainWindow and switching theme afterwards must not crash.
+        dark_window.tray_icon.hide()
+        dark_window.close()
+        dark_window.deleteLater()
+        self.window = None
+        self.settle()
+        setTheme(Theme.LIGHT)
+        self.settle()
+        setTheme(Theme.DARK)
+        self.settle()
+        setTheme(Theme.LIGHT)
+        self.settle()
+
+    def test_windows_taskbar_ico_cache_and_shell_sync_hooks(self):
+        import struct
+        from PySide6.QtGui import QIcon
+        from app.ui import main_window, taskbar_icon
+
+        dark_png = main_window._resource_path("app_logo_dark.png")
+        frames = main_window._render_app_icon_images(dark_png)
+        self.assertTrue(frames)
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            # Pre-seed a stale cached file with an older digest to verify cleanup.
+            stale = os.path.join(cache_dir, "app_logo_dark_0000000000.ico")
+            with open(stale, "wb") as f:
+                f.write(b"stale")
+
+            ico_path = taskbar_icon.ensure_cached_ico(dark_png, frames, cache_dir=cache_dir)
+            self.assertTrue(os.path.isfile(ico_path))
+            self.assertTrue(ico_path.endswith(".ico"))
+            self.assertFalse(os.path.exists(stale))
+
+            # Verify valid ICO container header and Qt readability across sizes.
+            with open(ico_path, "rb") as f:
+                raw = f.read()
+            reserved, itype, count = struct.unpack_from("<HHH", raw, 0)
+            self.assertEqual((reserved, itype), (0, 1))
+            self.assertEqual(count, len(frames))
+
+            loaded = QIcon(ico_path)
+            self.assertFalse(loaded.isNull())
+            avail = {(s.width(), s.height()) for s in loaded.availableSizes()}
+            for sz in (16, 20, 24, 32, 48, 64, 128, 256):
+                self.assertIn((sz, sz), avail)
+
+            # Second call reuses the exact cached file without rewriting.
+            mtime_before = os.path.getmtime(ico_path)
+            ico_path_2 = taskbar_icon.ensure_cached_ico(dark_png, frames, cache_dir=cache_dir)
+            self.assertEqual(ico_path_2, ico_path)
+            self.assertEqual(os.path.getmtime(ico_path_2), mtime_before)
+
+        # Verify MainWindow calls PropertyStore sync before WM_SETICON and
+        # refreshes the live taskbar tab when visible theme toggles occur.
+        applied = []
+        refreshed = []
+        cleared = []
+
+        def fake_apply(hwnd, *, dark, ico_path="", relaunch_command="", display_name="FlowBench"):
+            applied.append((hwnd, dark, os.path.basename(ico_path), display_name, bool(relaunch_command)))
+            return True
+
+        with (
+            patch("app.ui.main_window.apply_window_taskbar_properties", side_effect=fake_apply),
+            patch("app.ui.main_window.refresh_window_taskbar_button",
+                  side_effect=lambda hwnd, *, active=False: refreshed.append((hwnd, active)) or True),
+            patch("app.ui.main_window.clear_window_taskbar_properties",
+                  side_effect=lambda hwnd: cleared.append(hwnd) or True),
+            patch.object(MainWindow, "_can_sync_windows_taskbar", return_value=True),
+            patch.object(MainWindow, "_native_hwnd", return_value=0x12345),
+        ):
+            window = self.make_window()
+            self.assertTrue(applied)
+            self.assertEqual(applied[-1][:3], (0x12345, False, "app.ico"))
+            self.assertEqual(refreshed, [])
+
+            setTheme(Theme.DARK)
+            self.settle()
+            self.assertEqual(applied[-1][0], 0x12345)
+            self.assertEqual(applied[-1][1], True)
+            self.assertTrue(applied[-1][2].startswith("app_logo_dark_"))
+            self.assertTrue(applied[-1][2].endswith(".ico"))
+            self.assertEqual(len(refreshed), 1)
+            self.assertEqual(refreshed[-1][0], 0x12345)
+
+            setTheme(Theme.LIGHT)
+            self.settle()
+            self.assertEqual(applied[-1][:3], (0x12345, False, "app.ico"))
+            self.assertEqual(len(refreshed), 2)
+
+            window.tray_icon.hide()
+            window.close()
+            self.assertEqual(cleared, [0x12345])
+            window.deleteLater()
+            self.window = None
+            self.settle()
+
     def test_agent_connection_fields_share_a_column(self):
         window = self.make_window()
         window.resize(1080, 700)

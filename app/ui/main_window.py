@@ -5,8 +5,8 @@ import threading
 
 import shiboken6
 from PySide6.QtCore import QAbstractAnimation, QEvent, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QImage, QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import QAbstractScrollArea, QStackedWidget, QSystemTrayIcon
+from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QStackedWidget, QSystemTrayIcon
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import Action, FluentWindow, NavigationItemPosition, RoundMenu, isDarkTheme, qconfig
 
@@ -23,6 +23,13 @@ from app.ui.monitor_view import MonitorView
 from app.ui.page_transition import TOTAL_DURATION_MS, Win11StackedWidget
 from app.ui.settings_view import SettingsView
 from app.ui.stress_view import StressView
+from app.ui.taskbar_icon import (
+    apply_window_taskbar_properties,
+    clear_window_taskbar_properties,
+    default_relaunch_command,
+    ensure_cached_ico,
+    refresh_window_taskbar_button,
+)
 from app.ui import info_bar_fit
 
 # Every InfoBar wraps by pixel width, so long messages stay inside the window.
@@ -36,7 +43,9 @@ PAGE_TRANSITION_MS = TOTAL_DURATION_MS
 TITLE_BAR_LOGO_HEIGHT = 18
 TITLE_BAR_LOGO_LEFT_SPACING = 6
 TITLE_BAR_LOGO_TITLE_SPACING = 5
+APP_ICON_SIZES = (16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 96, 128, 256)
 _TITLE_LOGO_IMAGE_CACHE = {}
+_APP_ICON_IMAGE_CACHE = {}
 
 
 def _resource_path(rel: str) -> str:
@@ -63,6 +72,112 @@ def _get_logo_path(dark: bool) -> str:
         if os.path.isfile(path):
             return path
     return _get_icon_path()
+
+
+def _get_app_icon_candidates(dark: bool) -> tuple[str, ...]:
+    """返回当前主题对应的任务栏与托盘图标候选资源（按优先级排序）。"""
+    if dark:
+        return ("app_logo_dark.png", "app.ico", "app_logo.png")
+    return ("app.ico", "app_logo.png", "app_logo_dark.png")
+
+
+def _render_app_icon_images(path: str, sizes=APP_ICON_SIZES) -> tuple[QImage, ...]:
+    """将品牌 PNG 逐级降采样为多分辨率方形 QImage，按 mtime 缓存（不缓存 QPixmap）。"""
+    size_key = tuple(sorted({int(sz) for sz in sizes if int(sz) > 0}))
+    if not size_key:
+        return ()
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return ()
+    cache_key = (path, size_key)
+    cached = _APP_ICON_IMAGE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+
+    source = QImage(path)
+    if source.isNull() or source.width() <= 0 or source.height() <= 0:
+        return ()
+
+    # Build a progressive halving pyramid once so small tray/taskbar sizes
+    # (16..48 px) retain smooth anti-aliased edges without one-shot aliasing.
+    pyramid = [source]
+    while max(pyramid[-1].width(), pyramid[-1].height()) >= 32:
+        prev = pyramid[-1]
+        half_w = max(1, prev.width() // 2)
+        half_h = max(1, prev.height() // 2)
+        aspect = Qt.IgnoreAspectRatio if prev.width() == prev.height() else Qt.KeepAspectRatio
+        step = prev.scaled(half_w, half_h, aspect, Qt.SmoothTransformation)
+        if step.isNull() or step.size() == prev.size():
+            break
+        pyramid.append(step)
+
+    images = []
+    for sz in size_key:
+        base = pyramid[0]
+        for level in pyramid:
+            if max(level.width(), level.height()) >= sz:
+                base = level
+            else:
+                break
+        if base.width() == sz and base.height() == sz:
+            scaled = base
+        else:
+            scaled = base.scaled(sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if scaled.isNull():
+            continue
+        if scaled.width() != sz or scaled.height() != sz:
+            canvas = QImage(sz, sz, QImage.Format_ARGB32_Premultiplied)
+            canvas.fill(Qt.transparent)
+            painter = QPainter(canvas)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawImage(
+                (sz - scaled.width()) // 2,
+                (sz - scaled.height()) // 2,
+                scaled,
+            )
+            painter.end()
+            scaled = canvas
+        images.append(scaled)
+
+    result = tuple(images)
+    if result:
+        _APP_ICON_IMAGE_CACHE[cache_key] = (mtime, result)
+    return result
+
+
+def _load_app_icon_bundle(dark: bool):
+    """按当前深浅主题加载任务栏与系统托盘图标，返回 ``(QIcon, source_path, ico_path)``。
+
+    浅色主题沿用原始 ``app.ico``；深色主题使用 ``app_logo_dark.png`` 构建的
+    多分辨率图标并生成本地缓存 ``.ico``（供 Windows Shell 任务栏属性使用）；
+    资源缺失或损坏时自动按优先级回退。
+    """
+    for name in _get_app_icon_candidates(dark):
+        path = _resource_path(name)
+        if not path or not os.path.isfile(path):
+            continue
+        if path.lower().endswith(".ico"):
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon, path, os.path.abspath(path)
+            continue
+        images = _render_app_icon_images(path)
+        if not images:
+            continue
+        icon = QIcon()
+        for img in images:
+            icon.addPixmap(QPixmap.fromImage(img))
+        if not icon.isNull():
+            ico_path = ensure_cached_ico(path, images)
+            return icon, path, ico_path
+    return QIcon(), "", ""
+
+
+def _load_app_icon(dark: bool):
+    """按当前深浅主题加载任务栏与系统托盘图标，返回 ``(QIcon, path)``。"""
+    icon, path, _ = _load_app_icon_bundle(dark)
+    return icon, path
 
 
 def _alpha_crop_image(image: QImage) -> QImage:
@@ -260,22 +375,29 @@ class MainWindow(FluentWindow):
         self._init_title_bar_logo()
 
     def _init_title_bar_logo(self):
-        """在标题栏应用名称左侧显示随深浅主题切换的品牌 Logo。"""
+        """在标题栏应用名称左侧显示随深浅主题切换的品牌 Logo，并同步任务栏与托盘图标。"""
         title_bar = getattr(self, "titleBar", None)
         icon_label = getattr(title_bar, "iconLabel", None) if title_bar is not None else None
 
-        # Detach stock FluentTitleBar.setIcon before assigning the native .ico
-        # taskbar icon so the title bar always keeps our alpha-cropped,
-        # theme-aware, HiDPI brand logo.
+        # Detach stock FluentTitleBar.setIcon before assigning the taskbar/app
+        # icon so the title bar always keeps our alpha-cropped, theme-aware,
+        # HiDPI brand logo.
         if title_bar is not None and hasattr(title_bar, "setIcon"):
             try:
                 self.windowIconChanged.disconnect(title_bar.setIcon)
             except (RuntimeError, TypeError):
                 pass
 
-        icon_path = _get_icon_path()
-        if os.path.isfile(icon_path):
-            self.setWindowIcon(QIcon(icon_path))
+        self._app_icon_dark = None
+        self._app_icon_path = ""
+        self._app_icon_ico_path = ""
+        self._taskbar_applied_hwnd = 0
+        self._taskbar_applied_dark = None
+        self._update_app_icon(force=True)
+
+        if not getattr(self, "_title_logo_theme_connected", False):
+            qconfig.themeChanged.connect(self._on_title_logo_theme_changed)
+            self._title_logo_theme_connected = True
 
         if title_bar is None or icon_label is None:
             return
@@ -297,12 +419,98 @@ class MainWindow(FluentWindow):
         self._title_logo_path = ""
         self._update_title_bar_logo(force=True)
 
-        if not getattr(self, "_title_logo_theme_connected", False):
-            qconfig.themeChanged.connect(self._on_title_logo_theme_changed)
-            self._title_logo_theme_connected = True
-
     def _on_title_logo_theme_changed(self, *_args):
         self._update_title_bar_logo()
+        self._update_app_icon()
+
+    def _can_sync_windows_taskbar(self) -> bool:
+        """仅在真实 Windows 桌面平台且窗口允许上屏时同步 Shell 任务栏属性。"""
+        if sys.platform != "win32":
+            return False
+        if QGuiApplication.platformName().lower() != "windows":
+            return False
+        if self.testAttribute(Qt.WA_DontShowOnScreen):
+            return False
+        return True
+
+    def _native_hwnd(self) -> int:
+        try:
+            return int(self.internalWinId() or 0)
+        except Exception:
+            return 0
+
+    def _sync_windows_taskbar_icon(self, *, dark: bool, ico_path: str) -> bool:
+        if not self._can_sync_windows_taskbar():
+            return False
+        hwnd = self._native_hwnd()
+        if hwnd <= 0:
+            return False
+        relaunch_cmd = default_relaunch_command(_resource_path("main.py"))
+        ok = apply_window_taskbar_properties(
+            hwnd,
+            dark=dark,
+            ico_path=ico_path,
+            relaunch_command=relaunch_cmd,
+            display_name="FlowBench",
+        )
+        if ok:
+            self._taskbar_applied_hwnd = hwnd
+            self._taskbar_applied_dark = dark
+        return ok
+
+    def _clear_windows_taskbar_icon(self):
+        hwnd = getattr(self, "_taskbar_applied_hwnd", 0) or self._native_hwnd()
+        if hwnd > 0 and self._can_sync_windows_taskbar():
+            clear_window_taskbar_properties(hwnd)
+        self._taskbar_applied_hwnd = 0
+        self._taskbar_applied_dark = None
+
+    def _update_app_icon(self, *, force: bool = False):
+        """按当前深浅主题刷新窗口任务栏图标、应用图标与系统托盘图标。"""
+        if not shiboken6.isValid(self):
+            return
+        dark = bool(isDarkTheme())
+        hwnd = self._native_hwnd()
+        hwnd_stale = (
+            self._can_sync_windows_taskbar()
+            and hwnd > 0
+            and (
+                hwnd != getattr(self, "_taskbar_applied_hwnd", 0)
+                or dark != getattr(self, "_taskbar_applied_dark", None)
+            )
+        )
+        if not force and dark == getattr(self, "_app_icon_dark", None) and not hwnd_stale:
+            return
+
+        icon, path, ico_path = _load_app_icon_bundle(dark)
+        if icon.isNull():
+            return
+
+        prev_dark = getattr(self, "_app_icon_dark", None)
+        self._app_icon_dark = dark
+        self._app_icon_path = path
+        self._app_icon_ico_path = ico_path
+
+        # Write per-window AppUserModel properties before WM_SETICON so Windows
+        # Explorer sees the dark AUMID and RelaunchIconResource instead of the
+        # static Start Menu FlowBench.lnk icon.
+        self._sync_windows_taskbar_icon(dark=dark, ico_path=ico_path)
+        self.setWindowIcon(icon)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.setWindowIcon(icon)
+        tray_icon = getattr(self, "tray_icon", None)
+        if tray_icon is not None and shiboken6.isValid(tray_icon):
+            tray_icon.setIcon(icon)
+
+        if (
+            self.isVisible()
+            and self._can_sync_windows_taskbar()
+            and ((prev_dark is not None and prev_dark != dark) or hwnd_stale)
+        ):
+            cur_hwnd = self._native_hwnd()
+            if cur_hwnd > 0:
+                refresh_window_taskbar_button(cur_hwnd, active=self.isActiveWindow())
 
     def _update_title_bar_logo(self, *, force: bool = False):
         """按当前深浅主题与屏幕 DPI 刷新标题栏品牌 Logo。"""
@@ -422,12 +630,16 @@ class MainWindow(FluentWindow):
 
     def _init_tray(self):
         """初始化系统托盘。"""
-        icon_path = _get_icon_path()
         self.tray_icon = QSystemTrayIcon(self)
-        if os.path.exists(icon_path):
-            self.tray_icon.setIcon(QIcon(icon_path))
-        else:
-            self.tray_icon.setIcon(self.windowIcon())
+        icon = self.windowIcon()
+        if icon.isNull():
+            dark = bool(isDarkTheme())
+            icon, path = _load_app_icon(dark)
+            if not icon.isNull():
+                self._app_icon_dark = dark
+                self._app_icon_path = path
+        if not icon.isNull():
+            self.tray_icon.setIcon(icon)
         self.tray_icon.setToolTip("FlowBench")
 
         # 使用 RoundMenu 自动适配深色/浅色主题。
@@ -564,6 +776,7 @@ class MainWindow(FluentWindow):
         self.stop_embedded_mcp()
         self.stop_mobile_companion()
         self._stop_agent_relay()
+        self._clear_windows_taskbar_icon()
         self.tray_icon.hide()
         from PySide6.QtWidgets import QApplication
         QApplication.quit()
@@ -639,6 +852,7 @@ class MainWindow(FluentWindow):
             self.stop_embedded_mcp()
             self.stop_mobile_companion()
             self._stop_agent_relay()
+            self._clear_windows_taskbar_icon()
             self.tray_icon.hide()
             event.accept()
 
@@ -785,6 +999,7 @@ class MainWindow(FluentWindow):
         """窗口首次显示时播放当前页面动画并确保尺寸正确。"""
         super().showEvent(event)
         self._update_title_bar_logo()
+        self._update_app_icon()
         if getattr(self, "_silent_autostart", False):
             self._silent_autostart = False
             from PySide6.QtWidgets import QApplication
