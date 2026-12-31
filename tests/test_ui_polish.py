@@ -26,9 +26,9 @@ class UiPolishTests(unittest.TestCase):
     def setUp(self):
         self.saved_settings = copy.deepcopy(settings._data)
         settings._data.update({
-            "language": "zh-CN", "theme": "light", "animations_enabled": False,
-            "minimize_to_tray": False, "auto_check_updates": False,
-            "stress_form": {}, "authorized": [],
+            "language": "zh-CN", "theme": "light", "theme_adaptive_icons": True,
+            "animations_enabled": False, "minimize_to_tray": False,
+            "auto_check_updates": False, "stress_form": {}, "authorized": [],
         })
         setTheme(Theme.LIGHT)
         self.market_patch = patch("app.services.market.MarketClient.fetch_index")
@@ -72,7 +72,7 @@ class UiPolishTests(unittest.TestCase):
                 window.monitor, window.market, window.settingsView]
 
     def test_page_reveal_animations_are_freed(self):
-        from app.ui.page_transition import Win11StackedWidget, detect_header_cut_y
+        from app.ui.page_transition import TOTAL_DURATION_MS, Win11StackedWidget, detect_header_cut_y
 
         window = self.make_window(animations=True)
         self.assertIsInstance(window.stackedWidget.view, Win11StackedWidget)
@@ -84,7 +84,7 @@ class UiPolishTests(unittest.TestCase):
         for _round in range(3):
             for page in self.pages(window):
                 window.switchTo(page)
-                self.wait(450)
+                self.wait(TOTAL_DURATION_MS + 120)
             counts.append(animations())
         # Single reusable QVariantAnimation: zero leaked animations across switches.
         self.assertEqual(counts[2] - counts[0], 0, counts)
@@ -154,6 +154,92 @@ class UiPolishTests(unittest.TestCase):
         window.switchTo(window.monitor)
         self.assertFalse(view._overlay.isVisible())
         self.assertIs(window.stackedWidget.currentWidget(), window.monitor)
+
+    def test_navigation_return_button_navigates_back_through_history(self):
+        from app.ui.page_transition import TOTAL_DURATION_MS
+
+        window = self.make_window(animations=True)
+        panel = window.navigationInterface.panel
+        back_btn = panel.returnButton
+        self.assertTrue(back_btn.isVisible())
+        self.assertIs(window.stackedWidget.currentWidget(), window.dashboard)
+
+        # Navigate Dashboard -> Stress -> Monitor, then click the Back arrow twice.
+        window.switchTo(window.stress)
+        self.wait(TOTAL_DURATION_MS + 100)
+        self.assertIs(window.stackedWidget.currentWidget(), window.stress)
+        self.assertTrue(back_btn.isEnabled())
+
+        window.switchTo(window.monitor)
+        self.wait(TOTAL_DURATION_MS + 100)
+        self.assertIs(window.stackedWidget.currentWidget(), window.monitor)
+        self.assertTrue(back_btn.isEnabled())
+
+        back_btn.click()
+        self.assertIs(window.stackedWidget.currentWidget(), window.stress)
+        self.assertEqual(window.stackedWidget.view._ani.duration(), TOTAL_DURATION_MS)
+        self.wait(TOTAL_DURATION_MS + 100)
+        self.assertFalse(window.stackedWidget.view._overlay.isVisible())
+        self.assertEqual(panel._currentRouteKey, window.stress.objectName())
+
+        # Also works immediately with page animations turned off.
+        window.set_page_animations_enabled(False)
+        back_btn.click()
+        self.settle()
+        self.assertIs(window.stackedWidget.currentWidget(), window.dashboard)
+        self.assertEqual(panel._currentRouteKey, window.dashboard.objectName())
+        self.assertFalse(window.stackedWidget.view._overlay.isVisible())
+
+    def test_navigation_menu_button_press_release_animation(self):
+        from PySide6.QtTest import QTest
+        from app.ui.icons import MenuButtonAnimator
+
+        window = self.make_window(animations=True)
+        menu = window.navigationInterface.panel.menuButton
+        anim = window._menu_btn_animator
+        self.assertIsInstance(anim, MenuButtonAnimator)
+        self.assertAlmostEqual(anim.bar_scale, 1.0, places=2)
+
+        def ink_span(img: QImage) -> int:
+            xs = [
+                x for y in range(img.height()) for x in range(img.width())
+                if img.pixelColor(x, y).lightness() < 120
+            ]
+            return (max(xs) - min(xs) + 1) if xs else 0
+
+        rest_img = menu.grab().toImage()
+        rest_span = ink_span(rest_img)
+        self.assertGreaterEqual(rest_span, 14)
+
+        # Press and hold: the three horizontal bars squeeze smoothly inward.
+        center = menu.rect().center()
+        QTest.mousePress(menu, Qt.LeftButton, Qt.NoModifier, center)
+        self.wait(anim.PRESS_DURATION_MS + 60)
+        self.assertAlmostEqual(anim.bar_scale, anim.PRESSED_SCALE, delta=0.03)
+        pressed_span = ink_span(menu.grab().toImage())
+        self.assertLess(pressed_span, rest_span - 4)
+
+        # Release: the bars expand smoothly back to full width.
+        QTest.mouseRelease(menu, Qt.LeftButton, Qt.NoModifier, center)
+        self.wait(anim.RELEASE_DURATION_MS + 80)
+        self.assertAlmostEqual(anim.bar_scale, 1.0, delta=0.02)
+        self.assertEqual(ink_span(menu.grab().toImage()), rest_span)
+
+        # Quick tap: still completes the squeeze and rebounds cleanly to 1.0.
+        QTest.mousePress(menu, Qt.LeftButton, Qt.NoModifier, center)
+        self.wait(25)
+        QTest.mouseRelease(menu, Qt.LeftButton, Qt.NoModifier, center)
+        self.wait(anim.PRESS_DURATION_MS + anim.RELEASE_DURATION_MS + 100)
+        self.assertAlmostEqual(anim.bar_scale, 1.0, delta=0.02)
+
+        # With page animations disabled, pressing does not animate or shrink the bars.
+        window.set_page_animations_enabled(False)
+        QTest.mousePress(menu, Qt.LeftButton, Qt.NoModifier, center)
+        self.wait(60)
+        self.assertAlmostEqual(anim.bar_scale, 1.0, places=3)
+        QTest.mouseRelease(menu, Qt.LeftButton, Qt.NoModifier, center)
+        self.settle()
+        self.assertAlmostEqual(anim.bar_scale, 1.0, places=3)
 
     def test_win11_transition_matches_surface_color_and_never_blanks(self):
         from app.ui.page_transition import (
@@ -622,6 +708,199 @@ class UiPolishTests(unittest.TestCase):
             window.deleteLater()
             self.window = None
             self.settle()
+
+    def test_theme_adaptive_icons_setting_controls_taskbar_and_tray_icons(self):
+        from app.services.settings import AppSettings
+
+        self.assertIn("theme_adaptive_icons", AppSettings.SAFE_BACKUP_KEYS)
+        self.assertTrue(AppSettings.DEFAULTS["theme_adaptive_icons"])
+        self.assertEqual(
+            AppSettings._sanitize_loaded_data({"theme_adaptive_icons": "invalid"})["theme_adaptive_icons"],
+            True,
+        )
+
+        applied = []
+        refreshed = []
+
+        def fake_apply(hwnd, *, dark, ico_path="", relaunch_command="", display_name="FlowBench"):
+            applied.append((hwnd, dark, os.path.basename(ico_path)))
+            return True
+
+        settings._data["theme_adaptive_icons"] = True
+        with (
+            patch("app.ui.main_window.apply_window_taskbar_properties", side_effect=fake_apply),
+            patch("app.ui.main_window.refresh_window_taskbar_button",
+                  side_effect=lambda hwnd, *, active=False: refreshed.append(hwnd) or True),
+            patch("app.ui.main_window.clear_window_taskbar_properties", return_value=True),
+            patch.object(MainWindow, "_can_sync_windows_taskbar", return_value=True),
+            patch.object(MainWindow, "_native_hwnd", return_value=0x23456),
+            patch.object(settings, "save", return_value=True),
+        ):
+            window = self.make_window()
+            sv = window.settingsView
+            self.assertTrue(sv.adaptiveIconSwitch.isChecked())
+            light_32 = window.windowIcon().pixmap(32, 32).toImage()
+            light_tray = window.tray_icon.icon().pixmap(16, 16).toImage()
+
+            # Dark mode with adaptive icons ON: taskbar & tray switch to dark logo.
+            setTheme(Theme.DARK)
+            self.settle()
+            self.assertEqual(os.path.basename(window._app_icon_path), "app_logo_dark.png")
+            self.assertEqual(os.path.basename(window._title_logo_path), "app_logo_dark.png")
+            dark_32 = window.windowIcon().pixmap(32, 32).toImage()
+            dark_tray = window.tray_icon.icon().pixmap(16, 16).toImage()
+            self.assertNotEqual(dark_32, light_32)
+            self.assertNotEqual(dark_tray, light_tray)
+            self.assertEqual(applied[-1][:2], (0x23456, True))
+            self.assertEqual(len(refreshed), 1)
+
+            # Turning the setting OFF while in dark mode immediately restores light taskbar & tray icons,
+            # while keeping the in-window title bar logo matched to dark mode.
+            sv.adaptiveIconSwitch.setChecked(False)
+            self.settle()
+            self.assertFalse(settings.theme_adaptive_icons)
+            self.assertEqual(os.path.basename(window._app_icon_path), "app.ico")
+            self.assertEqual(os.path.basename(window._title_logo_path), "app_logo_dark.png")
+            self.assertEqual(window.windowIcon().pixmap(32, 32).toImage(), light_32)
+            self.assertEqual(self.app.windowIcon().pixmap(32, 32).toImage(), light_32)
+            self.assertEqual(window.tray_icon.icon().pixmap(16, 16).toImage(), light_tray)
+            self.assertEqual(applied[-1], (0x23456, False, "app.ico"))
+            self.assertEqual(len(refreshed), 2)
+
+            # Switching light <-> dark with adaptive icons OFF keeps app.ico and avoids taskbar churn.
+            setTheme(Theme.LIGHT)
+            self.settle()
+            setTheme(Theme.DARK)
+            self.settle()
+            self.assertEqual(os.path.basename(window._app_icon_path), "app.ico")
+            self.assertEqual(window.windowIcon().pixmap(32, 32).toImage(), light_32)
+            self.assertEqual(window.tray_icon.icon().pixmap(16, 16).toImage(), light_tray)
+            self.assertEqual(len(refreshed), 2)
+
+            # Turning it back ON in dark mode immediately restores dark taskbar & tray icons.
+            sv.adaptiveIconSwitch.setChecked(True)
+            self.settle()
+            self.assertTrue(settings.theme_adaptive_icons)
+            self.assertEqual(os.path.basename(window._app_icon_path), "app_logo_dark.png")
+            self.assertEqual(window.windowIcon().pixmap(32, 32).toImage(), dark_32)
+            self.assertEqual(window.tray_icon.icon().pixmap(16, 16).toImage(), dark_tray)
+            self.assertEqual(applied[-1][:2], (0x23456, True))
+            self.assertEqual(len(refreshed), 3)
+
+            # Save failure reverts the switch cleanly without changing icons.
+            with patch.object(settings, "set", return_value=False), \
+                    patch("app.ui.settings_view.InfoBar.error") as err_bar:
+                sv.adaptiveIconSwitch.setChecked(False)
+                self.settle()
+            self.assertTrue(sv.adaptiveIconSwitch.isChecked())
+            self.assertEqual(os.path.basename(window._app_icon_path), "app_logo_dark.png")
+            err_bar.assert_called_once()
+
+            # Launching directly in dark mode with adaptive icons OFF keeps app.ico.
+            window.tray_icon.hide()
+            window.close()
+            window.deleteLater()
+            self.window = None
+            self.settle()
+
+            settings._data["theme_adaptive_icons"] = False
+            dark_fixed = self.make_window()
+            self.assertFalse(dark_fixed.settingsView.adaptiveIconSwitch.isChecked())
+            self.assertEqual(os.path.basename(dark_fixed._app_icon_path), "app.ico")
+            self.assertEqual(os.path.basename(dark_fixed._title_logo_path), "app_logo_dark.png")
+            self.assertEqual(dark_fixed.windowIcon().pixmap(32, 32).toImage(), light_32)
+            self.assertEqual(dark_fixed.tray_icon.icon().pixmap(16, 16).toImage(), light_tray)
+            self.assertIn("图标跟随深浅色：否", dark_fixed.settingsView._diagnostic_summary())
+
+    def test_fluent_modal_dialogs_allow_title_bar_window_dragging(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtTest import QTest
+        from qfluentwidgets import MessageBox
+        from app.ui import dialog_drag
+        from app.ui.agent_view import GenerateNodeDialog
+
+        window = self.make_window()
+        window.move(320, 220)
+        self.settle()
+        win_handle = window.windowHandle()
+        self.assertIsNotNone(win_handle)
+
+        # 1. During a real modal GenerateNodeDialog.exec(), dragging the title bar
+        #    works repeatedly even when the window is away from (0, 0) and moves
+        #    between drags (including when Windows swallows MouseButtonRelease),
+        #    while backdrop and title-bar buttons do not, and dblclick maximizes.
+        dlg = GenerateNodeDialog(window)
+        moves = []
+        maxes = []
+
+        def run_modal_gestures():
+            tb_pt = window.titleBar.mapTo(window, QPoint(240, 20))
+            # First drag (simulate Windows eating MouseButtonRelease after move)
+            QTest.mousePress(win_handle, Qt.LeftButton, Qt.NoModifier, tb_pt)
+            QTest.mouseMove(win_handle, tb_pt + QPoint(20, 4))
+            window.move(540, 380)
+            self.app.processEvents()
+            # Second drag at the new window position must still work
+            QTest.mousePress(win_handle, Qt.LeftButton, Qt.NoModifier, tb_pt)
+            QTest.mouseMove(win_handle, tb_pt + QPoint(18, 6))
+            QTest.mouseRelease(win_handle, Qt.LeftButton, Qt.NoModifier, tb_pt + QPoint(18, 6))
+
+            # Dimmed backdrop below title bar should not drag the window.
+            backdrop_pt = QPoint(80, 200)
+            QTest.mousePress(win_handle, Qt.LeftButton, Qt.NoModifier, backdrop_pt)
+            QTest.mouseMove(win_handle, backdrop_pt + QPoint(25, 10))
+            QTest.mouseRelease(win_handle, Qt.LeftButton, Qt.NoModifier, backdrop_pt + QPoint(25, 10))
+
+            # Title-bar buttons (close/min/max) should not start a window drag.
+            close_pt = window.titleBar.closeBtn.mapTo(window, window.titleBar.closeBtn.rect().center())
+            QTest.mousePress(win_handle, Qt.LeftButton, Qt.NoModifier, close_pt)
+            QTest.mouseMove(win_handle, close_pt + QPoint(-12, 4))
+            QTest.mouseRelease(win_handle, Qt.LeftButton, Qt.NoModifier, close_pt + QPoint(-12, 4))
+
+            # Double-clicking the draggable title-bar region toggles maximize.
+            QTest.mouseDClick(win_handle, Qt.LeftButton, Qt.NoModifier, tb_pt)
+            dlg.reject()
+
+        with (
+            patch.object(dialog_drag, "startSystemMove", side_effect=lambda win, pos: moves.append((win, pos))),
+            patch.object(dialog_drag, "toggleMaxState", side_effect=lambda win: maxes.append(win)),
+        ):
+            QTimer.singleShot(30, run_modal_gestures)
+            dlg.exec()
+        dlg.deleteLater()
+        self.settle()
+
+        self.assertEqual(len(moves), 2)
+        self.assertIs(moves[0][0], window)
+        self.assertIs(moves[1][0], window)
+        self.assertEqual(maxes, [window])
+
+        # 2. MessageBox (which overrides eventFilter) also supports title-bar dragging
+        #    and preserves isClosableOnMaskClicked() for plain clicks without dragging.
+        box = MessageBox("Title", "Body", window)
+        box.setClosableOnMaskClicked(True)
+        box.show()
+        self.settle()
+        moves.clear()
+        with patch.object(dialog_drag, "startSystemMove", side_effect=lambda win, pos: moves.append(win)):
+            tb_pt = box.windowMask.mapFrom(window, window.titleBar.mapTo(window, QPoint(240, 20)))
+            QTest.mousePress(box.windowMask, Qt.LeftButton, Qt.NoModifier, tb_pt)
+            QTest.mouseMove(box.windowMask, tb_pt + QPoint(18, 3))
+            QTest.mouseRelease(box.windowMask, Qt.LeftButton, Qt.NoModifier, tb_pt + QPoint(18, 3))
+            self.assertEqual(moves, [window])
+            self.assertTrue(box.isVisible())
+
+            # A plain click on the backdrop still dismisses the dialog (after its 100 ms fade-out).
+            rejected = []
+            box.rejected.connect(lambda: rejected.append(True))
+            backdrop_pt = QPoint(40, 200)
+            QTest.mousePress(box.windowMask, Qt.LeftButton, Qt.NoModifier, backdrop_pt)
+            QTest.mouseRelease(box.windowMask, Qt.LeftButton, Qt.NoModifier, backdrop_pt)
+            self.wait(180)
+            self.assertEqual(rejected, [True])
+        box.close()
+        box.deleteLater()
+        self.settle()
 
     def test_agent_connection_fields_share_a_column(self):
         window = self.make_window()

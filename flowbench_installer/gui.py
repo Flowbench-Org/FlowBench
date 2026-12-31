@@ -10,14 +10,16 @@ Update:  one compact window that installs on its own and reopens FlowBench
 from __future__ import annotations
 
 import os
+import sys
 import time
 import weakref
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import shiboken6
 from PySide6.QtCore import (QEvent, QLocale, QPoint, QPointF, QRect, QRectF, QSize, QThread, Qt,
                             QTimer, Signal)
-from PySide6.QtGui import QColor, QFont, QHoverEvent, QIcon, QPainter, QPen, QRegion
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QHoverEvent, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (Action, BodyLabel, CaptionLabel, CheckableMenu, CheckBox,
                             FluentIcon, FluentTranslator, HyperlinkButton, IconWidget, InfoBarIcon,
@@ -28,8 +30,17 @@ from qfluentwidgets import (Action, BodyLabel, CaptionLabel, CheckableMenu, Chec
 from qfluentwidgets.components.widgets.menu import DropDownMenuAnimationManager
 from qframelesswindow import FramelessWindow, TitleBar, TitleBarButton
 
+from app.ui import dialog_drag
+from app.ui.taskbar_icon import (
+    apply_window_taskbar_properties,
+    clear_window_taskbar_properties,
+    load_theme_icon_bundle,
+    refresh_window_taskbar_button,
+)
 from flowbench_installer import core, visuals, winplat
 from flowbench_installer.session import SetupSession
+
+dialog_drag.install()
 
 SECONDARY = (QColor(0, 0, 0, 158), QColor(255, 255, 255, 178))
 ERROR = (QColor("#c42b1c"), QColor("#ff99a4"))
@@ -225,7 +236,9 @@ class InstallerWindow(FramelessWindow):
     languageChanged = Signal(bool)
 
     def __init__(self, *, chinese: Optional[bool] = None, resources: Optional[Path] = None,
-                 platform=winplat, motion: Optional[bool] = None, parent=None):
+                 platform=winplat, motion: Optional[bool] = None,
+                 taskbar_id: str = "FlowBench.Setup",
+                 icon_cache_dir: Optional[str] = None, parent=None):
         super().__init__(parent)
         # The frameless window's effect helper keeps the window in an attribute
         # it never reads: that cycle would leave a closed window to the cyclic
@@ -238,6 +251,8 @@ class InstallerWindow(FramelessWindow):
         self.chinese = platform.system_prefers_chinese() if chinese is None else bool(chinese)
         self.resources = Path(resources) if resources else None
         self.motion = motion_enabled(platform) if motion is None else bool(motion)
+        self._taskbar_id = taskbar_id
+        self._icon_cache_dir = icon_cache_dir
         self._texts = []
         self.art = visuals.LogoArt(self._resource("app_logo.png"),
                                    self._resource("app_logo_dark.png"))
@@ -247,9 +262,12 @@ class InstallerWindow(FramelessWindow):
         self.setObjectName("SetupWindow")
         self.setTitleBar(InstallerTitleBar(self))
         self.setResizeEnabled(False)
-        icon = self._resource("app.ico")
-        if icon:
-            self.setWindowIcon(QIcon(str(icon)))
+        self._window_icon_dark = None
+        self._window_icon_path = ""
+        self._window_icon_ico_path = ""
+        self._taskbar_applied_hwnd = 0
+        self._taskbar_applied_dark = None
+        self._update_window_icon(force=True)
         self.titleBar.languageButton.clicked.connect(self.show_language_menu)
         self.titleBar.themeButton.clicked.connect(self.toggle_theme)
         self.titleBar.languageButton.setToolTip("语言 · Language")
@@ -345,9 +363,100 @@ class InstallerWindow(FramelessWindow):
         setTheme(Theme.LIGHT if isDarkTheme() else Theme.DARK)
 
     def _on_theme_changed(self, *_args):
+        if not shiboken6.isValid(self):
+            return
         self.titleBar.apply_theme()
+        self._update_window_icon()
         self.retranslate()
         self.update()
+
+    def _can_sync_windows_taskbar(self) -> bool:
+        """Only touch Explorer's taskbar PropertyStore on a real visible Windows desktop."""
+        if sys.platform != "win32":
+            return False
+        if QGuiApplication.platformName().lower() != "windows":
+            return False
+        if self.testAttribute(Qt.WA_DontShowOnScreen):
+            return False
+        return True
+
+    def _native_hwnd(self) -> int:
+        try:
+            return int(self.internalWinId() or 0)
+        except Exception:
+            return 0
+
+    def _taskbar_app_id(self, dark: bool) -> str:
+        return f"{self._taskbar_id}.Dark" if dark else self._taskbar_id
+
+    def _sync_windows_taskbar_icon(self, *, dark: bool, ico_path: str) -> bool:
+        if not self._can_sync_windows_taskbar():
+            return False
+        hwnd = self._native_hwnd()
+        if hwnd <= 0:
+            return False
+        ok = apply_window_taskbar_properties(
+            hwnd,
+            dark=dark,
+            ico_path=ico_path,
+            relaunch_command="",
+            display_name="",
+            app_id=self._taskbar_app_id(dark),
+        )
+        if ok:
+            self._taskbar_applied_hwnd = hwnd
+            self._taskbar_applied_dark = dark
+        return ok
+
+    def _clear_windows_taskbar_icon(self):
+        hwnd = getattr(self, "_taskbar_applied_hwnd", 0) or self._native_hwnd()
+        if hwnd > 0 and self._can_sync_windows_taskbar():
+            clear_window_taskbar_properties(hwnd)
+        self._taskbar_applied_hwnd = 0
+        self._taskbar_applied_dark = None
+
+    def _update_window_icon(self, *, force: bool = False):
+        """Sync window, application, and Windows taskbar icons with light/dark mode."""
+        if not shiboken6.isValid(self):
+            return
+        dark = bool(isDarkTheme())
+        hwnd = self._native_hwnd()
+        hwnd_stale = (
+            self._can_sync_windows_taskbar()
+            and hwnd > 0
+            and (
+                hwnd != getattr(self, "_taskbar_applied_hwnd", 0)
+                or dark != getattr(self, "_taskbar_applied_dark", None)
+            )
+        )
+        if not force and dark == getattr(self, "_window_icon_dark", None) and not hwnd_stale:
+            return
+
+        icon, path, ico_path = load_theme_icon_bundle(
+            dark, self._resource, cache_dir=self._icon_cache_dir
+        )
+        if icon.isNull():
+            return
+
+        prev_dark = getattr(self, "_window_icon_dark", None)
+        self._window_icon_dark = dark
+        self._window_icon_path = path
+        self._window_icon_ico_path = ico_path
+
+        self._sync_windows_taskbar_icon(dark=dark, ico_path=ico_path)
+        self.setWindowIcon(icon)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.setWindowIcon(icon)
+
+        if (
+            self.isVisible()
+            and self._can_sync_windows_taskbar()
+            and ((prev_dark is not None and prev_dark != dark) or hwnd_stale)
+        ):
+            cur_hwnd = self._native_hwnd()
+            if cur_hwnd > 0:
+                refresh_window_taskbar_button(cur_hwnd, active=self.isActiveWindow())
 
     def _crossfade(self):
         """Fade the old look out over the new one."""
@@ -437,6 +546,7 @@ class InstallerWindow(FramelessWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._update_window_icon()
         self.clock.start()
         if not self._shown_once:
             self._shown_once = True
@@ -444,6 +554,10 @@ class InstallerWindow(FramelessWindow):
 
     def first_shown(self):
         """Start the intro animations (subclasses)."""
+
+    def closeEvent(self, event):
+        self._clear_windows_taskbar_icon()
+        super().closeEvent(event)
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -493,7 +607,9 @@ class SetupWindow(InstallerWindow):
                  platform=winplat, wait_timeout: float = 60.0,
                  motion: Optional[bool] = None, parent=None):
         super().__init__(chinese=chinese, resources=resources, platform=platform,
-                         motion=motion, parent=parent)
+                         motion=motion,
+                         taskbar_id="FlowBench.Update" if update else "FlowBench.Setup",
+                         parent=parent)
         self.payload = Path(payload)
         self.info = info
         self.update_mode = update
@@ -1220,4 +1336,4 @@ class SetupWindow(InstallerWindow):
                     self.platform.launch_detached(exe, (), self.target)
                 except Exception:
                     pass
-        event.accept()
+        super().closeEvent(event)

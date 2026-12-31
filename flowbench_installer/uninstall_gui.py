@@ -2,6 +2,8 @@
 (confirm -> progress -> done).  The logo drains as the files go."""
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -25,7 +27,9 @@ class UninstallWindow(InstallerWindow):
                  resources: Optional[Path] = None, platform=winplat,
                  wait_timeout: float = 30.0, motion: Optional[bool] = None, parent=None):
         super().__init__(chinese=chinese, resources=resources, platform=platform,
-                         motion=motion, parent=parent)
+                         motion=motion, taskbar_id="FlowBench.Uninstall",
+                         icon_cache_dir=os.path.join(tempfile.gettempdir(), "FlowBench", "icons"),
+                         parent=parent)
         self.target = Path(target)
         self.data_dir = Path(data_dir) if data_dir else core.user_data_dir()
         self.parent_pid = int(parent_pid or 0)
@@ -328,4 +332,4 @@ class UninstallWindow(InstallerWindow):
             return
         if not self.succeeded:
             self.finished.emit(False)
-        event.accept()
+        super().closeEvent(event)

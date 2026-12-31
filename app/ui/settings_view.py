@@ -1,4 +1,4 @@
-"""设置页：主题/语言/默认参数/日志管理/检查更新/安卓伴侣应用/作者。"""
+"""设置页：主题/语言/默认参数/日志管理/检查更新/官网/文档/安卓伴侣应用/作者。"""
 from PySide6.QtCore import Property, QAbstractAnimation, QEasingCurve, QEvent, QPropertyAnimation, QRectF, Qt, QUrl, QTimer
 from PySide6.QtGui import QColor, QDesktopServices, QCursor, QFont, QPainter, QPainterPath
 import shiboken6
@@ -20,6 +20,8 @@ from app.ui.disclaimer import DisclaimerDialog
 from app.ui.i18n import L
 from app.ui.icons import PHONE_WIN11_ICON
 
+WEBSITE_URL = "https://flowbench.org"
+DOCS_URL = "https://flowbench.org/docs"
 ANDROID_APP_NAME = "FlowBench Android"
 ANDROID_APP_URL = "https://github.com/Flowbench-Org/flowbench-android"
 AUTHOR_NAME = "Carlown"
@@ -649,6 +651,16 @@ class SettingsView(ScrollArea):
             L("切换浅色或深色 Fluent 主题", "Switch between light and dark Fluent theme"),
             self.darkSwitch, self.view))
 
+        self.adaptiveIconSwitch = SwitchButton()
+        self.adaptiveIconSwitch.setChecked(bool(settings.theme_adaptive_icons))
+        self.adaptiveIconSwitch.checkedChanged.connect(self._adaptive_icons_changed)
+        root.addWidget(FluentSettingCard(
+            FluentIcon.PHOTO,
+            L("任务栏与托盘图标跟随主题", "Adaptive taskbar & tray icons"),
+            L("开启后，深色模式下任务栏和系统托盘图标也会切换为深色样式；关闭则始终保持浅色图标",
+              "Switch taskbar and system tray icons to the dark variant in dark mode; keep the light icon when off"),
+            self.adaptiveIconSwitch, self.view))
+
         self.colorPicker = ThemeColorPicker(self.view)
         root.addWidget(FluentSettingCard(
             FluentIcon.PALETTE,
@@ -978,6 +990,56 @@ class SettingsView(ScrollArea):
             L("仅用于合法授权的性能测试。", "For legally authorized testing only."),
             aboutBtnsWrap, self.view, title_extra=self.newVersionBadge))
 
+        # 官网（可点击卡片）
+        self.websiteCard = ClickableCard(self.view)
+        self.websiteCard.setMinimumHeight(68)
+        self.websiteCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(WEBSITE_URL)))
+        wl = QHBoxLayout(self.websiteCard)
+        wl.setContentsMargins(16, 12, 20, 12)
+        wl.setSpacing(16)
+        self.websiteLeadIcon = IconWidget(FluentIcon.GLOBE, self.websiteCard)
+        self.websiteLeadIcon.setFixedSize(16, 16)
+        wl.addWidget(self.websiteLeadIcon, 0, Qt.AlignVCenter)
+        web_col = QVBoxLayout()
+        web_col.setContentsMargins(0, 0, 0, 0)
+        web_col.setSpacing(2)
+        web_col.addWidget(BodyLabel(L("官网", "Website"), self.websiteCard))
+        self.websiteUrlLabel = _muted_caption(
+            L(f"官方网站：{WEBSITE_URL}", f"Official Website: {WEBSITE_URL}"),
+            self.websiteCard,
+        )
+        web_col.addWidget(self.websiteUrlLabel)
+        wl.addLayout(web_col, 1)
+        self.websiteLinkIcon = IconWidget(FluentIcon.LINK, self.websiteCard)
+        self.websiteLinkIcon.setFixedSize(16, 16)
+        wl.addWidget(self.websiteLinkIcon, 0, Qt.AlignVCenter)
+        root.addWidget(self.websiteCard)
+
+        # 文档（可点击卡片）
+        self.docsCard = ClickableCard(self.view)
+        self.docsCard.setMinimumHeight(68)
+        self.docsCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(DOCS_URL)))
+        dl = QHBoxLayout(self.docsCard)
+        dl.setContentsMargins(16, 12, 20, 12)
+        dl.setSpacing(16)
+        self.docsLeadIcon = IconWidget(FluentIcon.DICTIONARY, self.docsCard)
+        self.docsLeadIcon.setFixedSize(16, 16)
+        dl.addWidget(self.docsLeadIcon, 0, Qt.AlignVCenter)
+        docs_col = QVBoxLayout()
+        docs_col.setContentsMargins(0, 0, 0, 0)
+        docs_col.setSpacing(2)
+        docs_col.addWidget(BodyLabel(L("文档", "Documentation"), self.docsCard))
+        self.docsUrlLabel = _muted_caption(
+            L(f"官方文档：{DOCS_URL}", f"Official Docs: {DOCS_URL}"),
+            self.docsCard,
+        )
+        docs_col.addWidget(self.docsUrlLabel)
+        dl.addLayout(docs_col, 1)
+        self.docsLinkIcon = IconWidget(FluentIcon.LINK, self.docsCard)
+        self.docsLinkIcon.setFixedSize(16, 16)
+        dl.addWidget(self.docsLinkIcon, 0, Qt.AlignVCenter)
+        root.addWidget(self.docsCard)
+
         # 安卓伴侣应用下载（可点击卡片，保持直接位于 authorCard 上方）
         self.androidAppCard = ClickableCard(self.view)
         self.androidAppCard.setMinimumHeight(68)
@@ -1101,6 +1163,7 @@ class SettingsView(ScrollArea):
     @staticmethod
     def _setting_display_name(setting_name: str) -> str:
         return {
+            "theme_adaptive_icons": L("任务栏与托盘图标跟随主题", "Adaptive taskbar & tray icons"),
             "minimize_to_tray": L("关闭时最小化到托盘", "Minimize to tray on close"),
             "launch_at_startup": L("开机自启动", "Launch at startup"),
             "auto_check_updates": L("启动时自动检查更新", "Auto-check for updates on launch"),
@@ -1440,6 +1503,20 @@ class SettingsView(ScrollArea):
             (_apply_theme, _apply_accent),
         )
 
+    def _adaptive_icons_changed(self, checked):
+        """保存任务栏与托盘图标随深浅色切换偏好并立即应用到主窗口。"""
+        enabled = bool(checked)
+        if not settings.set("theme_adaptive_icons", enabled):
+            was_blocked = self.adaptiveIconSwitch.blockSignals(True)
+            self.adaptiveIconSwitch.setChecked(bool(settings.theme_adaptive_icons))
+            self.adaptiveIconSwitch.blockSignals(was_blocked)
+            self._show_preference_save_error("theme_adaptive_icons")
+            return
+        apply_setting = getattr(
+            self.window(), "set_theme_adaptive_icons_enabled", None)
+        if callable(apply_setting):
+            apply_setting(enabled)
+
     def _animation_changed(self, checked):
         """保存动画偏好并立即应用到主窗口。"""
         if not settings.set("animations_enabled", bool(checked)):
@@ -1478,6 +1555,8 @@ class SettingsView(ScrollArea):
         """从 settings 同步本页控件，不触发写回信号。"""
         controls = (
             (self.darkSwitch, "setChecked", settings.theme == "dark"),
+            (self.adaptiveIconSwitch, "setChecked",
+             bool(settings.theme_adaptive_icons)),
             (self.animationSwitch, "setChecked",
              bool(settings.animations_enabled)),
             (self.traySwitch, "setChecked", bool(settings.minimize_to_tray)),
@@ -1515,6 +1594,10 @@ class SettingsView(ScrollArea):
             self.window(), "set_page_animations_enabled", None)
         if callable(apply_setting):
             apply_setting(bool(settings.animations_enabled))
+        apply_adaptive = getattr(
+            self.window(), "set_theme_adaptive_icons_enabled", None)
+        if callable(apply_adaptive):
+            apply_adaptive(bool(settings.theme_adaptive_icons))
 
     def _show_language_restart_notice(self):
         InfoBar.info(
@@ -1685,6 +1768,8 @@ class SettingsView(ScrollArea):
             L("PySide6 / Qt：", "PySide6 / Qt: ") + f"{pyside_version} / {qVersion()}",
             L("Fluent Widgets：", "Fluent Widgets: ") + fluent_version,
             L("主题 / 强调色：", "Theme / accent: ") + f"{theme_name} / {safe['theme_color']}",
+            L("图标跟随深浅色：", "Adaptive icons: ")
+            + yes_no(safe["theme_adaptive_icons"]),
             L("语言：", "Language: ") + language_name,
             L("页面动画：", "Page animations: ")
             + yes_no(safe["animations_enabled"]),

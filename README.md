@@ -2,24 +2,19 @@
 
 **English** · [简体中文](README_zh.md)
 
-<br>
-
 <a href="https://flowbench.org/">
-  <img src="./LargeLogo-light-preview.png" alt="FlowBench Logo" width="577" height="184">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/flowbench-en-dark.webp">
+    <img src="./.github/assets/flowbench-en-light.webp" alt="FlowBench stress test settings and monitoring dashboard with sample CPU, memory and network activity" width="100%">
+  </picture>
 </a>
 
-<br><br>
-
 **Legally-Authorized Network Stress Testing & Performance Monitoring Tool.**
-
-<br>
 
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6)](https://github.com/Flowbench-Org/FlowBench/releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB)](https://www.python.org)
 [![Release](https://img.shields.io/github/v/release/Flowbench-Org/FlowBench?color=0078D6)](https://github.com/Flowbench-Org/FlowBench/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-orange)](LICENSE)
-
-<br>
 
 [Download](https://github.com/Flowbench-Org/FlowBench/releases/latest) · [Website](https://flowbench.org/) · [Plugins](PLUGINS.md) · [MCP](MCP.md) · [Engine](ENGINE.md) · [Server Agent](SERVER_AGENT.md) · [Changelog](CHANGELOG.md)
 
@@ -108,7 +103,7 @@ One step (stops at the first failure and prints the installer path):
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build_installer.ps1
-# Output: installer/FlowBench-Setup-1.2.25.exe
+# Output: installer/FlowBench-Setup-1.2.26.exe
 ```
 
 Python, the packages in `requirements.txt` and PyInstaller build the application and its own
@@ -127,7 +122,7 @@ powershell -File build_all.ps1
 python -m PyInstaller --clean --noconfirm Uninstall.spec
 python tools/make_payload.py
 python -m PyInstaller --clean --noconfirm Setup.spec
-# Output: dist/FlowBench-Setup-1.2.25.exe
+# Output: dist/FlowBench-Setup-1.2.26.exe
 ```
 
 To publish, upload `FlowBench-Setup-<version>.exe` to the GitHub release under exactly that

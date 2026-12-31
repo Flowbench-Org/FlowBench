@@ -19,6 +19,7 @@ class AppSettings:
     SAFE_BACKUP_KEYS = (
         "theme",
         "theme_color",
+        "theme_adaptive_icons",
         "language",
         "animations_enabled",
         "default_threads",
@@ -43,6 +44,7 @@ class AppSettings:
     DEFAULTS = {
         "theme": "light",             # dark / light
         "theme_color": "#0078D4",     # 主题强调色（按钮、进度条等）
+        "theme_adaptive_icons": True, # 深色模式下任务栏和系统托盘图标是否随主题切换
         "language": "auto",            # auto（跟随系统）/ zh-CN / en-US
         "animations_enabled": True,    # 页面切换与控件浮现动画
         "_lang_migrated": True,        # 新安装无需执行旧版固定语言迁移
@@ -326,7 +328,7 @@ class AppSettings:
             if type(value) is not str or value not in ("auto", "rust", "python"):
                 raise ValueError("engine must be auto, rust or python")
             return value
-        if key in ("animations_enabled", "minimize_to_tray",
+        if key in ("theme_adaptive_icons", "animations_enabled", "minimize_to_tray",
                    "auto_check_updates", "china_mirror"):
             if type(value) is not bool:
                 raise ValueError(f"{key} must be a boolean")

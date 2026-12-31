@@ -118,7 +118,7 @@ def read_app_version() -> str:
                 return m.group(1)
         except Exception:
             continue
-    return "1.2.25"
+    return "1.2.26"
 
 
 APP_VERSION = read_app_version()
@@ -2488,7 +2488,7 @@ class FlowBenchController:
             int(settings.mcp_port or 8765),
         )
         log.info(f"MCP: updated settings keys={sorted(validated)}")
-        theme_keys = {"theme", "theme_color", "animations_enabled"}
+        theme_keys = {"theme", "theme_color", "theme_adaptive_icons", "animations_enabled"}
         self._notify_gui("sync_settings", bool(theme_keys.intersection(validated)))
         if new_mcp != prev_mcp:
             self._notify_gui("schedule_mcp_reconfigure")

@@ -324,28 +324,56 @@ class UiModeTests(unittest.TestCase):
 
     def test_settings_android_companion_card_above_author(self):
         from PySide6.QtCore import QUrl
-        from app.ui.settings_view import ANDROID_APP_URL, AUTHOR_URL
+        from app.ui.settings_view import ANDROID_APP_URL, AUTHOR_URL, DOCS_URL, WEBSITE_URL
 
-        for language, expected_title in (
-            ("zh-CN", "安卓伴侣应用下载"),
-            ("en-US", "Android Companion App Download"),
+        for language, expected_website, expected_docs, expected_title in (
+            ("zh-CN", "官网", "文档", "安卓伴侣应用下载"),
+            ("en-US", "Website", "Documentation", "Android Companion App Download"),
         ):
             with self.subTest(language=language), self.window_for(language, Theme.LIGHT) as window:
                 window.switchTo(window.settingsView)
                 self.settle()
                 view = window.settingsView
                 root_layout = view.view.layout()
+                website_idx = root_layout.indexOf(view.websiteCard)
+                docs_idx = root_layout.indexOf(view.docsCard)
                 android_idx = root_layout.indexOf(view.androidAppCard)
                 author_idx = root_layout.indexOf(view.authorCard)
-                self.assertGreaterEqual(android_idx, 0)
+                self.assertGreaterEqual(website_idx, 0)
+                self.assertEqual(docs_idx, website_idx + 1)
+                self.assertEqual(android_idx, docs_idx + 1)
                 self.assertEqual(author_idx, android_idx + 1)
 
+                website_texts = ui_texts(view.websiteCard)
+                self.assertIn(expected_website, website_texts)
+                self.assertTrue(any(WEBSITE_URL in text for text in website_texts))
+                docs_texts = ui_texts(view.docsCard)
+                self.assertIn(expected_docs, docs_texts)
+                self.assertTrue(any(DOCS_URL in text for text in docs_texts))
                 texts = ui_texts(view.androidAppCard)
                 self.assertIn(expected_title, texts)
                 self.assertTrue(any(ANDROID_APP_URL in text for text in texts))
                 self.assertEqual((view.androidLeadIcon.width(), view.androidLeadIcon.height()), (20, 20))
                 # Enlarged phone icon stays vertically centered on the same axis and keeps text column aligned.
                 author_icon = view.authorCard.layout().itemAt(0).widget()
+                self.assertAlmostEqual(
+                    view.websiteLeadIcon.geometry().center().x(),
+                    author_icon.geometry().center().x(),
+                    delta=1,
+                )
+                self.assertEqual(
+                    view.websiteUrlLabel.geometry().left(),
+                    view.authorCard.layout().itemAt(1).geometry().left(),
+                )
+                self.assertAlmostEqual(
+                    view.docsLeadIcon.geometry().center().x(),
+                    author_icon.geometry().center().x(),
+                    delta=1,
+                )
+                self.assertEqual(
+                    view.docsUrlLabel.geometry().left(),
+                    view.authorCard.layout().itemAt(1).geometry().left(),
+                )
                 self.assertAlmostEqual(
                     view.androidLeadIcon.geometry().center().x(),
                     author_icon.geometry().center().x(),
@@ -357,6 +385,12 @@ class UiModeTests(unittest.TestCase):
                 )
 
                 with patch("app.ui.settings_view.QDesktopServices.openUrl") as open_url:
+                    view.websiteCard.clicked.emit()
+                    open_url.assert_called_once_with(QUrl(WEBSITE_URL))
+                    open_url.reset_mock()
+                    view.docsCard.clicked.emit()
+                    open_url.assert_called_once_with(QUrl(DOCS_URL))
+                    open_url.reset_mock()
                     view.androidAppCard.clicked.emit()
                     open_url.assert_called_once_with(QUrl(ANDROID_APP_URL))
                     open_url.reset_mock()

@@ -8,7 +8,7 @@ from PySide6.QtCore import QAbstractAnimation, QEvent, QPoint, QRect, QSize, Qt,
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QStackedWidget, QSystemTrayIcon
 from qfluentwidgets import FluentIcon as FIF
-from qfluentwidgets import Action, FluentWindow, NavigationItemPosition, RoundMenu, isDarkTheme, qconfig
+from qfluentwidgets import Action, FluentWindow, NavigationItemPosition, RoundMenu, isDarkTheme, qconfig, qrouter
 
 from app.services.settings import settings
 from app.ui.agent_view import AgentView
@@ -16,7 +16,7 @@ from app.ui.busy_overlay import BusyOverlay
 from app.ui.collab_view import CollabView
 from app.ui.dashboard import DashboardView
 from app.ui.i18n import L
-from app.ui.icons import COLLAB_ICON, MONITOR_ICON, SERVER_ICON
+from app.ui.icons import COLLAB_ICON, MONITOR_ICON, SERVER_ICON, MenuButtonAnimator
 from app.ui.market_view import MarketView
 from app.ui.mobile_view import MobileCompanionView
 from app.ui.monitor_view import MonitorView
@@ -24,16 +24,22 @@ from app.ui.page_transition import TOTAL_DURATION_MS, Win11StackedWidget
 from app.ui.settings_view import SettingsView
 from app.ui.stress_view import StressView
 from app.ui.taskbar_icon import (
+    APP_ICON_SIZES,
     apply_window_taskbar_properties,
     clear_window_taskbar_properties,
     default_relaunch_command,
     ensure_cached_ico,
+    get_app_icon_candidates as _get_app_icon_candidates,
+    load_theme_icon_bundle,
     refresh_window_taskbar_button,
+    render_app_icon_images as _render_app_icon_images,
 )
-from app.ui import info_bar_fit
+from app.ui import dialog_drag, info_bar_fit
 
 # Every InfoBar wraps by pixel width, so long messages stay inside the window.
 info_bar_fit.install()
+# Allow dragging the frameless window by its title bar while modal dialogs are open.
+dialog_drag.install()
 
 MON_ICON = MONITOR_ICON
 PLUGIN_ICON = getattr(FIF, "APPLICATION", FIF.DEVELOPER_TOOLS)
@@ -43,9 +49,7 @@ PAGE_TRANSITION_MS = TOTAL_DURATION_MS
 TITLE_BAR_LOGO_HEIGHT = 18
 TITLE_BAR_LOGO_LEFT_SPACING = 6
 TITLE_BAR_LOGO_TITLE_SPACING = 5
-APP_ICON_SIZES = (16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 96, 128, 256)
 _TITLE_LOGO_IMAGE_CACHE = {}
-_APP_ICON_IMAGE_CACHE = {}
 
 
 def _resource_path(rel: str) -> str:
@@ -74,78 +78,6 @@ def _get_logo_path(dark: bool) -> str:
     return _get_icon_path()
 
 
-def _get_app_icon_candidates(dark: bool) -> tuple[str, ...]:
-    """返回当前主题对应的任务栏与托盘图标候选资源（按优先级排序）。"""
-    if dark:
-        return ("app_logo_dark.png", "app.ico", "app_logo.png")
-    return ("app.ico", "app_logo.png", "app_logo_dark.png")
-
-
-def _render_app_icon_images(path: str, sizes=APP_ICON_SIZES) -> tuple[QImage, ...]:
-    """将品牌 PNG 逐级降采样为多分辨率方形 QImage，按 mtime 缓存（不缓存 QPixmap）。"""
-    size_key = tuple(sorted({int(sz) for sz in sizes if int(sz) > 0}))
-    if not size_key:
-        return ()
-    try:
-        mtime = os.path.getmtime(path)
-    except OSError:
-        return ()
-    cache_key = (path, size_key)
-    cached = _APP_ICON_IMAGE_CACHE.get(cache_key)
-    if cached is not None and cached[0] == mtime:
-        return cached[1]
-
-    source = QImage(path)
-    if source.isNull() or source.width() <= 0 or source.height() <= 0:
-        return ()
-
-    # Build a progressive halving pyramid once so small tray/taskbar sizes
-    # (16..48 px) retain smooth anti-aliased edges without one-shot aliasing.
-    pyramid = [source]
-    while max(pyramid[-1].width(), pyramid[-1].height()) >= 32:
-        prev = pyramid[-1]
-        half_w = max(1, prev.width() // 2)
-        half_h = max(1, prev.height() // 2)
-        aspect = Qt.IgnoreAspectRatio if prev.width() == prev.height() else Qt.KeepAspectRatio
-        step = prev.scaled(half_w, half_h, aspect, Qt.SmoothTransformation)
-        if step.isNull() or step.size() == prev.size():
-            break
-        pyramid.append(step)
-
-    images = []
-    for sz in size_key:
-        base = pyramid[0]
-        for level in pyramid:
-            if max(level.width(), level.height()) >= sz:
-                base = level
-            else:
-                break
-        if base.width() == sz and base.height() == sz:
-            scaled = base
-        else:
-            scaled = base.scaled(sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        if scaled.isNull():
-            continue
-        if scaled.width() != sz or scaled.height() != sz:
-            canvas = QImage(sz, sz, QImage.Format_ARGB32_Premultiplied)
-            canvas.fill(Qt.transparent)
-            painter = QPainter(canvas)
-            painter.setRenderHint(QPainter.SmoothPixmapTransform)
-            painter.drawImage(
-                (sz - scaled.width()) // 2,
-                (sz - scaled.height()) // 2,
-                scaled,
-            )
-            painter.end()
-            scaled = canvas
-        images.append(scaled)
-
-    result = tuple(images)
-    if result:
-        _APP_ICON_IMAGE_CACHE[cache_key] = (mtime, result)
-    return result
-
-
 def _load_app_icon_bundle(dark: bool):
     """按当前深浅主题加载任务栏与系统托盘图标，返回 ``(QIcon, source_path, ico_path)``。
 
@@ -153,25 +85,11 @@ def _load_app_icon_bundle(dark: bool):
     多分辨率图标并生成本地缓存 ``.ico``（供 Windows Shell 任务栏属性使用）；
     资源缺失或损坏时自动按优先级回退。
     """
-    for name in _get_app_icon_candidates(dark):
+    def _resolve(name: str):
         path = _resource_path(name)
-        if not path or not os.path.isfile(path):
-            continue
-        if path.lower().endswith(".ico"):
-            icon = QIcon(path)
-            if not icon.isNull():
-                return icon, path, os.path.abspath(path)
-            continue
-        images = _render_app_icon_images(path)
-        if not images:
-            continue
-        icon = QIcon()
-        for img in images:
-            icon.addPixmap(QPixmap.fromImage(img))
-        if not icon.isNull():
-            ico_path = ensure_cached_ico(path, images)
-            return icon, path, ico_path
-    return QIcon(), "", ""
+        return path if (path and os.path.isfile(path)) else None
+
+    return load_theme_icon_bundle(dark, _resolve)
 
 
 def _load_app_icon(dark: bool):
@@ -273,6 +191,7 @@ class MainWindow(FluentWindow):
         self._first_show = True
         self._control_reveals = []
         self._page_animations_enabled = bool(settings.animations_enabled)
+        self._theme_adaptive_icons_enabled = bool(settings.theme_adaptive_icons)
         self._install_page_transition()
 
         def _report(percent, zh, en):
@@ -342,12 +261,16 @@ class MainWindow(FluentWindow):
         # 侧边栏收起成图标时，鼠标移到选项上立刻弹出带尖角的名字气泡。
         # 每个页面在 addSubInterface 里挂上，插件后来加的页面也一样。
         self._nav_bubbles = None
+        self._menu_btn_animator = None
         if panel is not None and hasattr(panel, "displayModeChanged"):
             from app.ui.nav_bubble import NavBubbles
             self._nav_bubbles = NavBubbles(panel)
             menu = getattr(panel, "menuButton", None)
             if menu is not None:
                 self._nav_bubbles.attach(menu, menu.toolTip)
+                self._menu_btn_animator = MenuButtonAnimator(
+                    menu, enabled=self._page_animations_enabled
+                )
         # 展开/收起动画结束后重排一次，保证文字绘制宽度与面板最终宽度一致
         ani = getattr(panel, "expandAni", None) if panel is not None else None
         if ani is not None:
@@ -465,11 +388,23 @@ class MainWindow(FluentWindow):
         self._taskbar_applied_hwnd = 0
         self._taskbar_applied_dark = None
 
+    def _effective_app_icon_dark(self) -> bool:
+        """仅在深色模式且开启图标随主题切换时使用深色任务栏与托盘图标。"""
+        adaptive = getattr(self, "_theme_adaptive_icons_enabled", None)
+        if adaptive is None:
+            adaptive = bool(settings.theme_adaptive_icons)
+        return bool(isDarkTheme()) and bool(adaptive)
+
+    def set_theme_adaptive_icons_enabled(self, enabled: bool):
+        """立即启用或关闭任务栏与系统托盘图标随深浅色主题切换。"""
+        self._theme_adaptive_icons_enabled = bool(enabled)
+        self._update_app_icon()
+
     def _update_app_icon(self, *, force: bool = False):
-        """按当前深浅主题刷新窗口任务栏图标、应用图标与系统托盘图标。"""
+        """按当前深浅主题与设置刷新窗口任务栏图标、应用图标与系统托盘图标。"""
         if not shiboken6.isValid(self):
             return
-        dark = bool(isDarkTheme())
+        dark = self._effective_app_icon_dark()
         hwnd = self._native_hwnd()
         hwnd_stale = (
             self._can_sync_windows_taskbar()
@@ -619,6 +554,10 @@ class MainWindow(FluentWindow):
             return
         route_key = widget.objectName()
         try:
+            qrouter.remove(route_key)
+        except Exception:
+            pass
+        try:
             self.navigationInterface.removeWidget(route_key)
         except Exception:
             pass
@@ -633,7 +572,7 @@ class MainWindow(FluentWindow):
         self.tray_icon = QSystemTrayIcon(self)
         icon = self.windowIcon()
         if icon.isNull():
-            dark = bool(isDarkTheme())
+            dark = self._effective_app_icon_dark()
             icon, path = _load_app_icon(dark)
             if not icon.isNull():
                 self._app_icon_dark = dark
@@ -914,6 +853,9 @@ class MainWindow(FluentWindow):
         panel = getattr(self.navigationInterface, "panel", None)
         if panel is not None and hasattr(panel, "setIndicatorAnimationEnabled"):
             panel.setIndicatorAnimationEnabled(enabled)
+        animator = getattr(self, "_menu_btn_animator", None)
+        if animator is not None:
+            animator.set_enabled(enabled)
 
     def _stop_page_transition(self):
         """Stop the transition across supported Fluent Widgets versions."""

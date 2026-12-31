@@ -4,12 +4,12 @@
 Matches Windows 11 Settings' crisp, cohesive entrance choreography with zero
 brightness jump, border pop, or mid-transition blank frame:
   1. The incoming page title locks in place immediately at the top.
-  2. Outgoing body fades out smoothly over ~95 ms in place.
-  3. At ~50 ms (overlapping the tail of the fade-out so the viewport never
+  2. Outgoing body fades out smoothly over ~120 ms in place.
+  3. At ~65 ms (overlapping the tail of the fade-out so the viewport never
      blinks empty), the incoming page body glides smoothly upward by 64 px
-     as a single cohesive surface using WinUI's Fluent decelerate curve
-     cubic-bezier(0.1, 0.9, 0.2, 1.0) while fading from 0 -> 1 over ~125 ms,
-     clipped cleanly beneath the stationary page title.
+     as a single cohesive surface over ~355 ms using WinUI's Fluent decelerate
+     curve cubic-bezier(0.1, 0.9, 0.2, 1.0) while fading from 0 -> 1 over
+     ~180 ms (420 ms total), clipped cleanly beneath the stationary page title.
 
 Rendered through a single HiDPI QPainter overlay composited onto the exact
 elevated ``StackedWidget`` surface color (preserving ClearType subpixel text
@@ -43,10 +43,10 @@ from qfluentwidgets import SubtitleLabel, TitleLabel, isDarkTheme, qconfig
 from qfluentwidgets.common.animation import FluentAnimation
 
 
-OUT_DURATION_MS = 80
-IN_START_MS = 45
-IN_DURATION_MS = 235
-IN_FADE_MS = 120
+OUT_DURATION_MS = 120
+IN_START_MS = 65
+IN_DURATION_MS = 355
+IN_FADE_MS = 180
 TOTAL_DURATION_MS = IN_START_MS + IN_DURATION_MS
 SLIDE_OFFSET_PX = 64.0
 _CORNER_RADIUS_PX = 11.5
@@ -439,10 +439,38 @@ class Win11StackedWidget(QStackedWidget):
             self._stopAnimation()
         super().removeWidget(widget)
 
-    def setCurrentWidget(self, widget: QWidget, duration: int = None, **_kwargs):
-        self.setCurrentIndex(self.indexOf(widget), duration=duration)
+    def setCurrentWidget(
+        self,
+        widget: QWidget,
+        needPopOut: bool = False,
+        showNextWidgetDirectly: bool = True,
+        duration: int | None = None,
+        easingCurve=None,
+        **_kwargs,
+    ):
+        # StackedWidget.setCurrentWidget(..., popOut=True) — used by qrouter.pop()
+        # when the top-left Back button is clicked — forwards PopUpAniStackedWidget's
+        # positional arguments (widget, True, False, 300, InQuad). Accept them all
+        # and keep our configured TOTAL_DURATION_MS instead of the hardcoded 300 ms.
+        if needPopOut and duration == 300 and easingCurve is not None:
+            duration = None
+        self.setCurrentIndex(
+            self.indexOf(widget),
+            needPopOut=needPopOut,
+            showNextWidgetDirectly=showNextWidgetDirectly,
+            duration=duration,
+            easingCurve=easingCurve,
+        )
 
-    def setCurrentIndex(self, index: int, duration: int = None, **_kwargs):
+    def setCurrentIndex(
+        self,
+        index: int,
+        needPopOut: bool = False,
+        showNextWidgetDirectly: bool = True,
+        duration: int | None = None,
+        easingCurve=None,
+        **_kwargs,
+    ):
         if index < 0 or index >= self.count():
             return
         if index == self.currentIndex():

@@ -374,8 +374,9 @@ class FlowBackground:
 
     The gradient and the glows are painted once into a cached image.  Each
     wave is a pre-drawn strip whose pattern repeats every window width, so
-    sliding it sideways makes it flow; the packets riding the waves are small
-    pre-drawn streaks.  Only the band the waves move in needs repainting.
+    sliding it sideways makes it flow; the packets riding the waves pair a
+    cached glowing head with a tail traced along the wave curve itself.
+    Only the band the waves move in needs repainting.
     """
 
     # colour, alpha in light mode, alpha in dark mode, radius (x width), centre
@@ -394,6 +395,9 @@ class FlowBackground:
         (0.88, 18.0, (1, 3), -14.0, 4.4),
         (0.94, 10.0, (2, 3), 20.0, 5.6),
     )
+    _HEAD_RADIUS = 7.0
+    _TAIL_LENGTH = 28.0
+    _TAIL_STEPS = 10
 
     def __init__(self, motion: bool = True):
         self.motion = motion
@@ -449,16 +453,18 @@ class FlowBackground:
         return (amplitude * math.sin(k * main * u + phase)
                 + amplitude * 0.35 * math.sin(k * ripple * u + phase * 1.7))
 
+    def _strip_height(self, index: int) -> int:
+        return math.ceil(self.WAVES[index][1] * 2.7 + 8)
+
     def _strip(self, index: int, w: float, dark: bool, dpr: float) -> QImage:
-        amplitude = self.WAVES[index][1]
-        height = math.ceil(amplitude * 2.7 + 8)
+        height = self._strip_height(index)
 
         def make():
             image = self._canvas(w, height, dpr)
             painter = QPainter(image)
             painter.setRenderHint(QPainter.Antialiasing)
             path = QPainterPath()
-            steps = 72
+            steps = 96
             for i in range(steps + 1):
                 u = -12 + (w + 24) * i / steps
                 point = QPointF(u, height / 2 + self._curve(index, u, w))
@@ -476,28 +482,22 @@ class FlowBackground:
             return image
         return self._cached(("wave", index, dark, w, dpr), make)
 
-    def _streak(self, dark: bool, dpr: float, forward: bool) -> QImage:
+    def _head(self, dark: bool, dpr: float) -> QImage:
         def make():
-            image = self._canvas(40, 14, dpr)
+            radius = self._HEAD_RADIUS
+            size = radius * 2
+            image = self._canvas(size, size, dpr)
             painter = QPainter(image)
             painter.setRenderHint(QPainter.Antialiasing)
-            if not forward:
-                painter.translate(40, 0)
-                painter.scale(-1, 1)
             colour = "#7fe6ff" if dark else "#1f9df0"
-            tail = QLinearGradient(4, 0, 32, 0)
-            tail.setColorAt(0.0, rgba(colour, 0.0))
-            tail.setColorAt(1.0, rgba(colour, 0.55))
-            painter.setPen(QPen(QBrush(tail), 1.6, Qt.SolidLine, Qt.RoundCap))
-            painter.drawLine(QPointF(4, 7), QPointF(32, 7))
-            head = QRadialGradient(QPointF(32, 7), 7)
+            head = QRadialGradient(QPointF(radius, radius), radius)
             head.setColorAt(0.0, rgba("#ffffff" if dark else colour, 0.95))
             head.setColorAt(0.3, rgba(colour, 0.6))
             head.setColorAt(1.0, rgba(colour, 0.0))
-            painter.fillRect(QRectF(25, 0, 14, 14), QBrush(head))
+            painter.fillRect(QRectF(0, 0, size, size), QBrush(head))
             painter.end()
             return image
-        return self._cached(("streak", dark, dpr, forward), make)
+        return self._cached(("head", dark, dpr), make)
 
     def moving_rect(self, rect: QRectF) -> QRectF:
         """The band the waves and packets move in; the rest stays still."""
@@ -506,33 +506,65 @@ class FlowBackground:
         return QRectF(rect.left(), rect.top() + top, rect.width(), rect.height() - top)
 
     def paint(self, painter: QPainter, rect: QRectF, dark: bool, dpr: float = 1.0):
-        t = self.time()
         w, h = rect.width(), rect.height()
+        if w <= 0 or h <= 0:
+            return
+        t = self.time()
+        scale = dpr or 1.0
+        colour = "#7fe6ff" if dark else "#1f9df0"
+        head = self._head(dark, scale)
+        head_r = self._HEAD_RADIUS
         painter.save()
+        painter.setClipRect(rect, Qt.IntersectClip)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
-        painter.drawImage(rect.topLeft(), self._static(w, h, dark, dpr))
-        for index, (level, amplitude, _cycles, speed, phase) in enumerate(self.WAVES):
-            strip = self._strip(index, w, dark, dpr)
-            strip_h = strip.height() / dpr
+        painter.drawImage(rect.topLeft(), self._static(w, h, dark, scale))
+        for index, (level, _amplitude, _cycles, speed, phase) in enumerate(self.WAVES):
+            strip = self._strip(index, w, dark, scale)
+            strip_h = self._strip_height(index)
+            strip_w = strip.width() / scale
             offset = (speed * t) % w
             breath = 3.0 * math.sin(2 * math.pi * t / (11.0 + 2.3 * index) + phase)
-            top = round(rect.top() + level * h - strip_h / 2 + breath)
-            left = round(rect.left() - offset)
+            top = round((rect.top() + level * h - strip_h / 2 + breath) * scale) / scale
+            left = round((rect.left() - offset) * scale) / scale
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
             painter.drawImage(QPointF(left, top), strip)
-            painter.drawImage(QPointF(left + w, top), strip)
-            # Packets riding the wave, a little faster than it flows.
+            painter.drawImage(QPointF(left + strip_w, top), strip)
+            # Packets riding the wave, a little faster than it flows; each tail
+            # follows the drawn strip's exact curve so it never pulls off the line.
+            baseline_y = top + strip_h / 2
+            strip_offset = rect.left() - left
             forward = speed > 0
-            streak = self._streak(dark, dpr, forward)
+            direction = 1.0 if forward else -1.0
             span = w + 80
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
             for packet in range(2):
                 travel = abs(speed) * 2.6 * t + packet * span / 2 + index * 97
                 x = travel % span - 40
                 if not forward:
                     x = w - x
-                y = level * h + breath + self._curve(index, x + offset, w)
-                head = 32 if forward else 8
-                painter.drawImage(QPointF(round(rect.left() + x - head), round(rect.top() + y - 7)),
-                                  streak)
+                tail_x = x - direction * self._TAIL_LENGTH
+                if max(x + head_r, tail_x + 2) < 0 or min(x - head_r, tail_x - 2) > w:
+                    continue
+                start = QPointF(rect.left() + tail_x,
+                                baseline_y + self._curve(index, tail_x + strip_offset, w))
+                end = QPointF(rect.left() + x,
+                              baseline_y + self._curve(index, x + strip_offset, w))
+                path = QPainterPath(start)
+                for step in range(1, self._TAIL_STEPS):
+                    px = tail_x + direction * self._TAIL_LENGTH * (step / self._TAIL_STEPS)
+                    py = baseline_y + self._curve(index, px + strip_offset, w)
+                    path.lineTo(rect.left() + px, py)
+                path.lineTo(end)
+                tail = QLinearGradient(start, end)
+                tail.setColorAt(0.0, rgba(colour, 0.0))
+                tail.setColorAt(0.5, rgba(colour, 0.22))
+                tail.setColorAt(1.0, rgba(colour, 0.55))
+                painter.strokePath(
+                    path,
+                    QPen(QBrush(tail), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin),
+                )
+                painter.drawImage(QPointF(end.x() - head_r, end.y() - head_r), head)
         painter.restore()
 
 

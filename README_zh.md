@@ -2,24 +2,19 @@
 
 [English](README.md) · **简体中文**
 
-<br>
-
 <a href="https://flowbench.org/">
-  <img src="./LargeLogo-light-preview.png" alt="FlowBench Logo" width="577" height="184">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/flowbench-zh-dark.webp">
+    <img src="./.github/assets/flowbench-zh-light.webp" alt="FlowBench 压力测试配置与监控面板，展示 CPU、内存和网络速率的示例数据" width="100%">
+  </picture>
 </a>
 
-<br><br>
-
 **合法授权网络压力测试与性能监控工具。**
-
-<br>
 
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6)](https://github.com/Flowbench-Org/FlowBench/releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB)](https://www.python.org)
 [![Release](https://img.shields.io/github/v/release/Flowbench-Org/FlowBench?color=0078D6)](https://github.com/Flowbench-Org/FlowBench/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-orange)](LICENSE)
-
-<br>
 
 [下载](https://github.com/Flowbench-Org/FlowBench/releases/latest) · [官网](https://flowbench.org/) · [插件开发](PLUGINS.md) · [MCP 服务](MCP.md) · [原生引擎](ENGINE.md) · [服务器节点](SERVER_AGENT.md) · [更新日志](CHANGELOG.md)
 
@@ -105,7 +100,7 @@ python main.py
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build_installer.ps1
-# 产物位于 installer/FlowBench-Setup-1.2.25.exe
+# 产物位于 installer/FlowBench-Setup-1.2.26.exe
 ```
 
 Python、`requirements.txt` 中的依赖和 PyInstaller 即可构建应用与自带安装程序
@@ -124,7 +119,7 @@ powershell -File build_all.ps1
 python -m PyInstaller --clean --noconfirm Uninstall.spec
 python tools/make_payload.py
 python -m PyInstaller --clean --noconfirm Setup.spec
-# 产物位于 dist/FlowBench-Setup-1.2.25.exe
+# 产物位于 dist/FlowBench-Setup-1.2.26.exe
 ```
 
 发布时把 `FlowBench-Setup-<版本号>.exe` 原名上传到 GitHub Release，软件内更新按这个文件名查找。

@@ -4,8 +4,11 @@ import os
 import tempfile
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QIcon
-from qfluentwidgets import FluentIconBase, Theme
+from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QObject, QRectF, Qt, QVariantAnimation
+from PySide6.QtGui import QColor, QIcon, QPainter
+from PySide6.QtWidgets import QApplication
+import shiboken6
+from qfluentwidgets import FluentIcon, FluentIconBase, Theme
 from qfluentwidgets.common.icon import SvgIconEngine, drawSvgIcon, getIconColor
 
 _SVG_CACHE_DIR = Path(tempfile.gettempdir()) / "flowbench_svg_icons"
@@ -97,3 +100,156 @@ PHONE_WIN11_ICON = SvgFluentIcon(
     '<path d="M8.5 15.5h3" stroke-linecap="round"/>'
     '</svg>'
 )
+
+
+class AnimatedMenuButtonIcon(FluentIconBase):
+    """Windows 11 风格三横导航菜单图标：三条水平线可按 ``bar_scale`` 居中收缩与回弹。"""
+
+    def __init__(self, bar_scale: float = 1.0):
+        super().__init__()
+        self.bar_scale = float(bar_scale)
+
+    def path(self, theme=Theme.AUTO) -> str:
+        return FluentIcon.MENU.path(theme)
+
+    def render(self, painter, rect, theme=Theme.AUTO, indexes=None, *args, **attributes):
+        color = attributes.get("stroke") or attributes.get("fill")
+        if color is None and args and isinstance(args[0], dict):
+            color = args[0].get("stroke") or args[0].get("fill")
+        fill = QColor(color) if color is not None else QColor(
+            "#ffffff" if getIconColor(theme) == "white" else "#000000"
+        )
+        r = QRectF(rect)
+        w, h = r.width(), r.height()
+        if w <= 0 or h <= 0:
+            return
+        scale = max(0.2, min(1.2, float(self.bar_scale)))
+        bar_w = w * scale
+        bar_h = max(1.0, h / 16.0)
+        radius = bar_h / 2.0
+        x = r.center().x() - bar_w / 2.0
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(fill)
+        for frac in (3.0 / 16.0, 8.0 / 16.0, 13.0 / 16.0):
+            y = r.top() + h * frac - bar_h / 2.0
+            painter.drawRoundedRect(QRectF(x, y, bar_w, bar_h), radius, radius)
+        painter.restore()
+
+
+class MenuButtonAnimator(QObject):
+    """为侧边栏三横菜单按钮提供 Win11 风格的按下横向收缩、松手平滑回弹动效。"""
+
+    REST_SCALE = 1.0
+    PRESSED_SCALE = 0.56
+    PRESS_DURATION_MS = 115
+    RELEASE_DURATION_MS = 155
+
+    def __init__(self, button, enabled: bool = True):
+        super().__init__(button)
+        self._button = button
+        self._icon = AnimatedMenuButtonIcon(self.REST_SCALE)
+        self._enabled = bool(enabled)
+        self._is_pressed = False
+        self._rebound_pending = False
+
+        self._ani = QVariantAnimation(self)
+        self._ani.valueChanged.connect(self._on_value_changed)
+        self._ani.finished.connect(self._on_finished)
+
+        button.setIcon(self._icon)
+        button.installEventFilter(self)
+
+    @property
+    def icon(self) -> AnimatedMenuButtonIcon:
+        return self._icon
+
+    @property
+    def bar_scale(self) -> float:
+        return self._icon.bar_scale
+
+    def set_enabled(self, enabled: bool):
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self._is_pressed = False
+            self._rebound_pending = False
+            self._ani.stop()
+            self._set_scale(self.REST_SCALE)
+
+    def _set_scale(self, value: float):
+        self._icon.bar_scale = float(value)
+        if shiboken6.isValid(self._button):
+            self._button.update()
+
+    def _animate_to(self, target: float, duration_ms: int):
+        cur = self._icon.bar_scale
+        self._ani.stop()
+        if abs(cur - target) < 0.005:
+            self._set_scale(target)
+            return
+        self._ani.setStartValue(cur)
+        self._ani.setEndValue(float(target))
+        self._ani.setDuration(max(1, int(duration_ms)))
+        self._ani.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._ani.start()
+
+    def _on_value_changed(self, value):
+        self._set_scale(float(value))
+
+    def _on_finished(self):
+        if self._rebound_pending:
+            self._rebound_pending = False
+            if self._enabled and not self._is_pressed:
+                self._animate_to(self.REST_SCALE, self.RELEASE_DURATION_MS)
+
+    def _release(self):
+        if not self._is_pressed:
+            return
+        self._is_pressed = False
+        if not self._enabled:
+            self._rebound_pending = False
+            self._ani.stop()
+            self._set_scale(self.REST_SCALE)
+            return
+        # On a quick tap, finish squeezing briefly to PRESSED_SCALE before
+        # rebounding so the tactile press-and-release pulse always reads clearly.
+        if (
+            self._ani.state() == QAbstractAnimation.State.Running
+            and self._icon.bar_scale > self.PRESSED_SCALE + 0.08
+        ):
+            self._rebound_pending = True
+        else:
+            self._rebound_pending = False
+            self._animate_to(self.REST_SCALE, self.RELEASE_DURATION_MS)
+
+    def eventFilter(self, obj, event):
+        if obj is not self._button or not shiboken6.isValid(self._button):
+            return super().eventFilter(obj, event)
+
+        etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            if self._button.isEnabled():
+                self._is_pressed = True
+                self._rebound_pending = False
+                if self._enabled:
+                    self._animate_to(self.PRESSED_SCALE, self.PRESS_DURATION_MS)
+        elif etype == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._release()
+        elif etype == QEvent.Type.Leave:
+            if self._is_pressed and not (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+                self._release()
+        elif etype in (QEvent.Type.Hide, QEvent.Type.WindowDeactivate):
+            if self._is_pressed:
+                self._is_pressed = False
+                self._rebound_pending = False
+                self._ani.stop()
+                self._set_scale(self.REST_SCALE)
+        elif etype == QEvent.Type.EnabledChange and not self._button.isEnabled():
+            self._is_pressed = False
+            self._rebound_pending = False
+            self._ani.stop()
+            self._set_scale(self.REST_SCALE)
+
+        return super().eventFilter(obj, event)

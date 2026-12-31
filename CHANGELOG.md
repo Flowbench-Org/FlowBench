@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.2.26] - 2026-12-31
+
+### Added
+
+- **Official Website & Documentation Links in Settings (`app/ui/settings_view.py`)**: Added clickable **Website** (`https://flowbench.org`) and **Documentation** (`https://flowbench.org/docs`) cards to **Settings → About**, along with updated translations in `marketplace/japanese.py`, `marketplace/korean.py`, and `marketplace/russian.py`.
+- **Adaptive Taskbar & Tray Icons Setting (`app/services/settings.py`, `app/ui/settings_view.py`, `app/ui/main_window.py`, `app/mcp/`)**: Added an **Adaptive taskbar & tray icons** (`theme_adaptive_icons`, enabled by default) toggle under **Settings → Appearance** (including backup/restore, reset, diagnostic summary, and MCP `update_settings` support) so users can choose whether the taskbar and system tray icons follow light/dark mode or stay on the light icon.
+
+### Changed
+
+- **Windows 11 Hamburger Menu Button Micro-Animation (`app/ui/icons.py`, `app/ui/main_window.py`)**: Added a press-and-release horizontal squeeze animation (`100% → 56% → 100%`) to the sidebar navigation menu button (`menuButton`), synced with the **Page animations** setting.
+- **Theme-Adaptive Installer Taskbar Icons (`flowbench_installer/gui.py`, `flowbench_installer/uninstall_gui.py`, `app/ui/taskbar_icon.py`)**: Extended light/dark Windows taskbar icon synchronization (`SHGetPropertyStoreForWindow` + `ITaskbarList` refresh and cleanup on close) to the Setup, Update, and Uninstall windows using dedicated per-window AppUserModelIDs (`FlowBench.Setup[.Dark]`, `FlowBench.Update[.Dark]`, `FlowBench.Uninstall[.Dark]`).
+- **Slower Main-Window Page Transitions (`app/ui/page_transition.py`)**: Adjusted the Windows 11 Settings-style sidebar page transition from `280 ms` to `420 ms` (`120 ms` fade-out, `65 ms` overlap start, `355 ms` decelerated upward glide, `180 ms` fade-in) for a calmer feel without blank frames.
+
+### Fixed
+
+- **Top-Left Navigation Back Button (`app/ui/page_transition.py`, `app/ui/main_window.py`)**: Matched `Win11StackedWidget.setCurrentWidget()` / `setCurrentIndex()` to `PopUpAniStackedWidget`'s positional signature so clicking the top-left Back arrow (`qrouter.pop()`) smoothly returns through page history instead of failing with `TypeError`, and removed unloaded plugin routes from `qrouter`.
+- **Window Dragging While Fluent Modal Dialogs Are Open (`app/ui/dialog_drag.py`, `app/ui/main_window.py`, `flowbench_installer/gui.py`)**: Forwarded title-bar drag gestures (and double-click maximize where enabled) on `MaskDialogBase.windowMask` to the host window so both FlowBench and the installer can be dragged by their title bar while modal dialogs are open, without affecting dialog controls, title bar buttons, or `isClosableOnMaskClicked()`.
+- **Installer Background Wave Packet Tails (`flowbench_installer/visuals.py`)**: Replaced the flat horizontal pre-rendered streak sprite with a cached circular radial glow head and a curved gradient tail traced along each rendered wave path so packet light trails hug sloped curves cleanly at all DPI scales.
+
 ## [1.2.25] - 2026-12-29
 
 ### Added

@@ -19,13 +19,15 @@ import os
 import struct
 import sys
 import tempfile
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
-from PySide6.QtCore import QBuffer, QIODevice
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QBuffer, QIODevice, Qt
+from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 
 APP_USER_MODEL_ID_LIGHT = "FlowBench.App"
 APP_USER_MODEL_ID_DARK = "FlowBench.App.Dark"
+APP_ICON_SIZES = (16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 96, 128, 256)
+_APP_ICON_IMAGE_CACHE: dict[tuple[str, tuple[int, ...]], tuple[float, tuple[QImage, ...]]] = {}
 
 _IID_IPROPERTY_STORE = "{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}"
 _FMTID_APP_USER_MODEL = "{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"
@@ -194,6 +196,112 @@ def ensure_cached_ico(
     return ""
 
 
+def get_app_icon_candidates(dark: bool) -> tuple[str, ...]:
+    """返回当前主题对应的任务栏与托盘图标候选资源（按优先级排序）。"""
+    if dark:
+        return ("app_logo_dark.png", "app.ico", "app_logo.png")
+    return ("app.ico", "app_logo.png", "app_logo_dark.png")
+
+
+def render_app_icon_images(path: str, sizes=APP_ICON_SIZES) -> tuple[QImage, ...]:
+    """将品牌 PNG 逐级降采样为多分辨率方形 QImage，按 mtime 缓存（不缓存 QPixmap）。"""
+    size_key = tuple(sorted({int(sz) for sz in sizes if int(sz) > 0}))
+    if not size_key:
+        return ()
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return ()
+    cache_key = (path, size_key)
+    cached = _APP_ICON_IMAGE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+
+    source = QImage(path)
+    if source.isNull() or source.width() <= 0 or source.height() <= 0:
+        return ()
+
+    # Build a progressive halving pyramid once so small tray/taskbar sizes
+    # (16..48 px) retain smooth anti-aliased edges without one-shot aliasing.
+    pyramid = [source]
+    while max(pyramid[-1].width(), pyramid[-1].height()) >= 32:
+        prev = pyramid[-1]
+        half_w = max(1, prev.width() // 2)
+        half_h = max(1, prev.height() // 2)
+        aspect = Qt.IgnoreAspectRatio if prev.width() == prev.height() else Qt.KeepAspectRatio
+        step = prev.scaled(half_w, half_h, aspect, Qt.SmoothTransformation)
+        if step.isNull() or step.size() == prev.size():
+            break
+        pyramid.append(step)
+
+    images = []
+    for sz in size_key:
+        base = pyramid[0]
+        for level in pyramid:
+            if max(level.width(), level.height()) >= sz:
+                base = level
+            else:
+                break
+        if base.width() == sz and base.height() == sz:
+            scaled = base
+        else:
+            scaled = base.scaled(sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if scaled.isNull():
+            continue
+        if scaled.width() != sz or scaled.height() != sz:
+            canvas = QImage(sz, sz, QImage.Format_ARGB32_Premultiplied)
+            canvas.fill(Qt.transparent)
+            painter = QPainter(canvas)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawImage(
+                (sz - scaled.width()) // 2,
+                (sz - scaled.height()) // 2,
+                scaled,
+            )
+            painter.end()
+            scaled = canvas
+        images.append(scaled)
+
+    result = tuple(images)
+    if result:
+        _APP_ICON_IMAGE_CACHE[cache_key] = (mtime, result)
+    return result
+
+
+def load_theme_icon_bundle(
+    dark: bool,
+    resolve_path: Callable[[str], Optional[object]],
+    *,
+    cache_dir: Optional[str] = None,
+) -> tuple[QIcon, str, str]:
+    """按当前深浅主题加载任务栏图标，返回 ``(QIcon, source_path, ico_path)``。
+
+    浅色主题优先使用原始 ``app.ico``；深色主题优先使用 ``app_logo_dark.png``
+    构建的多分辨率图标并生成本地缓存 ``.ico``（供 Windows Shell 任务栏属性使用）；
+    资源缺失或损坏时自动按优先级回退。
+    """
+    for name in get_app_icon_candidates(dark):
+        resolved = resolve_path(name)
+        path = str(resolved) if resolved else ""
+        if not path or not os.path.isfile(path):
+            continue
+        if path.lower().endswith(".ico"):
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon, path, os.path.abspath(path)
+            continue
+        images = render_app_icon_images(path)
+        if not images:
+            continue
+        icon = QIcon()
+        for img in images:
+            icon.addPixmap(QPixmap.fromImage(img))
+        if not icon.isNull():
+            ico_path = ensure_cached_ico(path, images, cache_dir=cache_dir)
+            return icon, path, ico_path
+    return QIcon(), "", ""
+
+
 def default_relaunch_command(main_script_path: Optional[str] = None) -> str:
     """构造写入窗口 PropertyStore 的重启动命令，使固定到任务栏后可正常启动。"""
     exe = os.path.abspath(sys.executable)
@@ -268,12 +376,13 @@ def apply_window_taskbar_properties(
     ico_path: str = "",
     relaunch_command: str = "",
     display_name: str = "FlowBench",
+    app_id: Optional[str] = None,
 ) -> bool:
     """为指定主窗口 HWND 写入主题对应的 Windows 任务栏 PropertyStore 属性。
 
-    深色模式使用独立的窗口级 AUMID (``FlowBench.App.Dark``) 与深色 ``.ico``
+    深色模式使用独立的窗口级 AUMID (默认 ``FlowBench.App.Dark``) 与深色 ``.ico``
     资源路径，避免 Windows 10/11 资源管理器强行套用开始菜单 ``FlowBench.lnk``
-    中的静态亮色图标；浅色模式恢复 ``FlowBench.App`` 与原 ``app.ico``。
+    中的静态亮色图标；浅色模式恢复 ``FlowBench.App``（或传入的 ``app_id``）与原 ``app.ico``。
     """
     if sys.platform != "win32" or not hwnd:
         return False
@@ -303,8 +412,8 @@ def apply_window_taskbar_properties(
         )
         commit = _com_call(store, 7)
 
-        app_id = APP_USER_MODEL_ID_DARK if dark else APP_USER_MODEL_ID_LIGHT
-        entries = [(_PID_APP_USER_MODEL_ID, app_id)]
+        resolved_app_id = app_id or (APP_USER_MODEL_ID_DARK if dark else APP_USER_MODEL_ID_LIGHT)
+        entries = [(_PID_APP_USER_MODEL_ID, resolved_app_id)]
         if relaunch_command:
             entries.append((_PID_RELAUNCH_COMMAND, relaunch_command))
         if display_name:

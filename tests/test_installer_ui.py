@@ -341,6 +341,82 @@ class WordmarkAndBackgroundTests(unittest.TestCase):
             lightness = image.pixelColor(360, 120).lightness()
             self.assertTrue(lightness < 70 if dark else lightness > 200, lightness)
 
+    def test_packet_tail_follows_the_wave_curve(self):
+        """Regression: packet tails used to be pre-drawn horizontal streaks,
+        so they poked straight off sloped waves."""
+        from PySide6.QtCore import QRectF
+        w, h = 720.0, 480.0
+        rect = QRectF(0, 0, w, h)
+
+        def rgb_diff(a: QImage, b: QImage, x: float, y: float) -> int:
+            ca = a.pixelColor(int(round(x)), int(round(y)))
+            cb = b.pixelColor(int(round(x)), int(round(y)))
+            return (abs(ca.red() - cb.red())
+                    + abs(ca.green() - cb.green())
+                    + abs(ca.blue() - cb.blue()))
+
+        for speed in (24.0, -24.0):
+            class SingleWave(visuals.FlowBackground):
+                WAVES = ((0.75, 22.0, (2, 4), speed, 0.0),)
+
+            bg = SingleWave()
+            forward = speed > 0
+            direction = 1.0 if forward else -1.0
+            span = w + 80
+            # Find a moment where packet 0 sits on a steeply sloped section
+            # well inside the window (so the horizontal tail position is >= 6 px
+            # away from the actual wave curve 16 px behind the head).
+            chosen = None
+            for step in range(400):
+                t = step * 0.05
+                offset = (speed * t) % w
+                left = round(-offset)
+                strip_offset = -left
+                x = (abs(speed) * 2.6 * t) % span - 40
+                if not forward:
+                    x = w - x
+                probe_x = x - direction * 16.0
+                if not (60 <= x <= w - 60 and 60 <= probe_x <= w - 60):
+                    continue
+                dy = abs(bg._curve(0, probe_x + strip_offset, w)
+                         - bg._curve(0, x + strip_offset, w))
+                if dy >= 6.0:
+                    chosen = (t, x, probe_x, strip_offset)
+                    break
+            self.assertIsNotNone(chosen)
+            t, x, probe_x, strip_offset = chosen
+            strip_h = bg._strip_height(0)
+            import math
+            breath = 3.0 * math.sin(2 * math.pi * t / 11.0)
+            top = round(0.75 * h - strip_h / 2 + breath)
+            baseline_y = top + strip_h / 2
+            head_y = baseline_y + bg._curve(0, x + strip_offset, w)
+            curve_y = baseline_y + bg._curve(0, probe_x + strip_offset, w)
+
+            for dark in (False, True):
+                with self.subTest(speed=speed, dark=dark):
+                    base = QImage(int(w), int(h), QImage.Format_ARGB32_Premultiplied)
+                    p = QPainter(base)
+                    p.drawImage(rect.topLeft(), bg._static(w, h, dark, 1.0))
+                    strip = bg._strip(0, w, dark, 1.0)
+                    left = -strip_offset
+                    p.drawImage(QPointF(left, top), strip)
+                    p.drawImage(QPointF(left + w, top), strip)
+                    p.end()
+
+                    full = QImage(int(w), int(h), QImage.Format_ARGB32_Premultiplied)
+                    with mock.patch.object(visuals, "now", lambda: bg.epoch + t):
+                        p = QPainter(full)
+                        bg.paint(p, rect, dark, 1.0)
+                        p.end()
+
+                    # The tail lights up the curve itself, not a horizontal line off it.
+                    on_curve = max(rgb_diff(base, full, probe_x, curve_y + dy)
+                                   for dy in (-1, 0, 1))
+                    off_curve = rgb_diff(base, full, probe_x, head_y)
+                    self.assertGreater(on_curve, 15, (on_curve, off_curve))
+                    self.assertEqual(off_curve, 0, (on_curve, off_curve))
+
 
 class WizardTests(unittest.TestCase):
     @classmethod
@@ -376,6 +452,49 @@ class WizardTests(unittest.TestCase):
         self.assertTrue(bar.themeButton.isVisible())
         bar.closeBtn.click()
         self.assertFalse(win.isVisible())
+
+    def test_modal_dialog_allows_title_bar_dragging_without_maximize(self):
+        from qfluentwidgets import MessageBox
+        from app.ui import dialog_drag
+
+        win = self.wizard()
+        win.move(360, 240)
+        box = MessageBox("FlowBench", "Modal prompt", win)
+        box.show()
+        QApplication.processEvents()
+        moves = []
+        maxes = []
+        with (
+            mock.patch.object(dialog_drag, "startSystemMove", side_effect=lambda w, pos: moves.append(w)),
+            mock.patch.object(dialog_drag, "toggleMaxState", side_effect=lambda w: maxes.append(w)),
+        ):
+            tb_pt = box.windowMask.mapFrom(win, win.titleBar.mapTo(win, QPoint(200, 20)))
+            QTest.mousePress(box.windowMask, Qt.LeftButton, Qt.NoModifier, tb_pt)
+            QTest.mouseMove(box.windowMask, tb_pt + QPoint(16, 4))
+            QTest.mouseRelease(box.windowMask, Qt.LeftButton, Qt.NoModifier, tb_pt + QPoint(16, 4))
+            win.move(520, 380)
+            QApplication.processEvents()
+            QTest.mousePress(box.windowMask, Qt.LeftButton, Qt.NoModifier, tb_pt)
+            QTest.mouseMove(box.windowMask, tb_pt + QPoint(14, 4))
+            QTest.mouseRelease(box.windowMask, Qt.LeftButton, Qt.NoModifier, tb_pt + QPoint(14, 4))
+            self.assertEqual(moves, [win, win])
+
+            # Installer language/theme buttons in title bar must not start a drag.
+            moves.clear()
+            lang_pt = box.windowMask.mapFrom(
+                win,
+                win.titleBar.languageButton.mapTo(win, win.titleBar.languageButton.rect().center()),
+            )
+            QTest.mousePress(box.windowMask, Qt.LeftButton, Qt.NoModifier, lang_pt)
+            QTest.mouseMove(box.windowMask, lang_pt + QPoint(-10, 4))
+            QTest.mouseRelease(box.windowMask, Qt.LeftButton, Qt.NoModifier, lang_pt + QPoint(-10, 4))
+            self.assertEqual(moves, [])
+
+            # Installer is fixed-size (doubleClickEnabled=False): dblclick must not maximize.
+            QTest.mouseDClick(box.windowMask, Qt.LeftButton, Qt.NoModifier, tb_pt)
+            self.assertEqual(maxes, [])
+        box.close()
+        box.deleteLater()
 
     def test_english_and_chinese_everywhere(self):
         win = self.wizard()
@@ -450,6 +569,72 @@ class WizardTests(unittest.TestCase):
         win.toggle_theme()
         self.assertFalse(isDarkTheme())
         self.assertEqual(win.titleBar.closeBtn.normalColor.name(), "#000000")
+
+    def test_taskbar_icon_follows_theme_and_windows_shell_hooks(self):
+        setTheme(Theme.LIGHT)
+        applied = []
+        refreshed = []
+        cleared = []
+
+        def fake_apply(hwnd, *, dark, ico_path="", relaunch_command="", display_name="", app_id=None):
+            applied.append((hwnd, dark, os.path.basename(ico_path), app_id, relaunch_command))
+            return True
+
+        with (
+            mock.patch.object(gui, "apply_window_taskbar_properties", side_effect=fake_apply),
+            mock.patch.object(gui, "refresh_window_taskbar_button",
+                              side_effect=lambda hwnd, *, active=False: refreshed.append((hwnd, active)) or True),
+            mock.patch.object(gui, "clear_window_taskbar_properties",
+                              side_effect=lambda hwnd: cleared.append(hwnd) or True),
+            mock.patch.object(gui.InstallerWindow, "_can_sync_windows_taskbar", return_value=True),
+            mock.patch.object(gui.InstallerWindow, "_native_hwnd", return_value=0x54321),
+        ):
+            win = self.wizard()
+            self.assertEqual(os.path.basename(win._window_icon_path), "app.ico")
+            light_32 = win.windowIcon().pixmap(32, 32).toImage()
+            self.assertFalse(light_32.isNull())
+            self.assertEqual(app().windowIcon().pixmap(32, 32).toImage(), light_32)
+            self.assertEqual(applied[-1], (0x54321, False, "app.ico", "FlowBench.Setup", ""))
+            self.assertEqual(refreshed, [])
+
+            # Toggle to dark mode: switches window/app icon and live Windows taskbar icon.
+            win.toggle_theme()
+            self.assertEqual(os.path.basename(win._window_icon_path), "app_logo_dark.png")
+            dark_icon = win.windowIcon()
+            dark_sizes = {(s.width(), s.height()) for s in dark_icon.availableSizes()}
+            for sz in (16, 20, 24, 32, 48, 64, 128, 256):
+                self.assertIn((sz, sz), dark_sizes)
+            dark_32 = dark_icon.pixmap(32, 32).toImage()
+            self.assertNotEqual(dark_32, light_32)
+            self.assertEqual(app().windowIcon().pixmap(32, 32).toImage(), dark_32)
+            self.assertEqual(applied[-1][:2], (0x54321, True))
+            self.assertTrue(applied[-1][2].startswith("app_logo_dark_"))
+            self.assertTrue(applied[-1][2].endswith(".ico"))
+            self.assertEqual(applied[-1][3], "FlowBench.Setup.Dark")
+            self.assertEqual(len(refreshed), 1)
+            self.assertEqual(refreshed[-1][0], 0x54321)
+
+            # Toggle back to light mode: restores app.ico and refreshes taskbar button again.
+            win.toggle_theme()
+            self.assertEqual(os.path.basename(win._window_icon_path), "app.ico")
+            self.assertEqual(win.windowIcon().pixmap(32, 32).toImage(), light_32)
+            self.assertEqual(applied[-1], (0x54321, False, "app.ico", "FlowBench.Setup", ""))
+            self.assertEqual(len(refreshed), 2)
+
+            win.close()
+            self.assertEqual(cleared, [0x54321])
+
+            # Launching directly in dark mode (including update mode) applies dark icon at once.
+            setTheme(Theme.DARK)
+            with mock.patch.object(SetupWindow, "start_update", lambda self: None):
+                upd = SetupWindow(self.payload, self.info, update=True, target=self.target,
+                                  wait_pid=7, chinese=False, platform=self.platform, resources=ROOT)
+                upd.show()
+                self.assertEqual(os.path.basename(upd._window_icon_path), "app_logo_dark.png")
+                self.assertEqual(upd.windowIcon().pixmap(32, 32).toImage(), dark_32)
+                self.assertEqual(applied[-1][3], "FlowBench.Update.Dark")
+                upd.close()
+                self.assertEqual(cleared, [0x54321, 0x54321])
 
     def test_switching_fades_the_old_look_out(self):
         win = self.wizard()
@@ -654,6 +839,41 @@ class UninstallLookTests(unittest.TestCase):
         self.assertEqual(win.percentLabel.text(), "40%")
         self.assertIn("Removing: FlowBench.exe", win.progressDetail.text())
         self.assertAlmostEqual(win.progressLogo._target, 0.6)
+
+    def test_taskbar_icon_follows_theme_and_uses_temp_cache(self):
+        saved_theme = qconfig.themeMode.value
+        self.addCleanup(lambda: setTheme(saved_theme))
+        setTheme(Theme.LIGHT)
+        applied = []
+        cleared = []
+
+        def fake_apply(hwnd, *, dark, ico_path="", relaunch_command="", display_name="", app_id=None):
+            applied.append((hwnd, dark, ico_path, app_id))
+            return True
+
+        with (
+            mock.patch.object(gui, "apply_window_taskbar_properties", side_effect=fake_apply),
+            mock.patch.object(gui, "refresh_window_taskbar_button", return_value=True),
+            mock.patch.object(gui, "clear_window_taskbar_properties",
+                              side_effect=lambda hwnd: cleared.append(hwnd) or True),
+            mock.patch.object(gui.InstallerWindow, "_can_sync_windows_taskbar", return_value=True),
+            mock.patch.object(gui.InstallerWindow, "_native_hwnd", return_value=0x67890),
+        ):
+            win = self.window()
+            self.assertEqual(applied[-1][3], "FlowBench.Uninstall")
+            light_32 = win.windowIcon().pixmap(32, 32).toImage()
+            win.toggle_theme()
+            self.assertEqual(os.path.basename(win._window_icon_path), "app_logo_dark.png")
+            self.assertNotEqual(win.windowIcon().pixmap(32, 32).toImage(), light_32)
+            self.assertEqual(applied[-1][3], "FlowBench.Uninstall.Dark")
+            self.assertTrue(
+                os.path.normcase(os.path.abspath(applied[-1][2])).startswith(
+                    os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+                ),
+                applied[-1][2],
+            )
+            win.close()
+            self.assertEqual(cleared, [0x67890])
 
 
 class WindowLifetimeTests(unittest.TestCase):
